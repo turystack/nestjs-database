@@ -3,7 +3,6 @@ import { generateId, idTimestamp, isId } from '@turystack/fields/id'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { registerAuditActor } from '@/audit.context.js'
-import { runInTestContext } from '@/test-context.js'
 
 import type { DynamoConnection } from '@/dynamodb/client.dynamodb.js'
 import { createDynamoConnection } from '@/dynamodb/client.dynamodb.js'
@@ -15,6 +14,7 @@ import {
 	materializeDynamoSchema,
 } from '@/dynamodb/schema-builder.dynamodb.js'
 import type { DynamoTable } from '@/dynamodb/schema-builder.types.dynamodb.js'
+import { runInTest } from '@/testing/run-in-test.js'
 
 const ENDPOINT = process.env.TEST_DYNAMODB_ENDPOINT ?? 'http://localhost:8100'
 const PREFIX = 'e2e-'
@@ -945,28 +945,126 @@ describe('dynamodb upsert against a real DynamoDB', () => {
 		})
 	})
 
-	it('keeps is_test from the first write: an upsert outside a test run never unmarks an item', async () => {
-		await audited().deleteManyByKeys([
-			{
-				audited_item_id: 'upserted',
-			},
-		])
-		await runInTestContext(() =>
+	it('keeps each side of the test mark to itself, on reads and writes', async () => {
+		const realKey = {
+			audited_item_id: 'mark-real',
+		}
+		const testKey = {
+			audited_item_id: 'mark-test',
+		}
+
+		await audited().upsert({
+			...realKey,
+			name: 'real',
+		})
+		await runInTest(() =>
 			audited().upsert({
-				audited_item_id: 'upserted',
+				...testKey,
 				name: 'test',
 			}),
 		)
 
-		const after = await audited().upsert({
-			audited_item_id: 'upserted',
-			name: 'real',
+		await expect(audited().findById(testKey)).resolves.toBeUndefined()
+		await expect(audited().exists(testKey)).resolves.toBe(false)
+		expect(
+			await audited().findManyByKeys([
+				realKey,
+				testKey,
+			]),
+		).toHaveLength(1)
+
+		const attempts = (key: typeof realKey) => [
+			() =>
+				audited().updateById(key, {
+					name: 'crossed',
+				}),
+			() =>
+				audited().upsert({
+					...key,
+					name: 'crossed',
+				}),
+			() => audited().deleteById(key),
+		]
+
+		for (const attempt of attempts(testKey)) {
+			await expect(attempt()).rejects.toThrow()
+		}
+		for (const attempt of attempts(realKey)) {
+			await expect(runInTest(attempt)).rejects.toThrow()
+		}
+
+		await audited().deleteManyByKeys([
+			testKey,
+		])
+		await runInTest(async () => {
+			await expect(audited().findById(testKey)).resolves.toMatchObject({
+				is_test: true,
+				name: 'test',
+			})
+			await expect(audited().findById(realKey)).resolves.toMatchObject({
+				is_test: false,
+				name: 'real',
+			})
+			await audited().deleteManyByKeys([
+				realKey,
+				testKey,
+			])
+		})
+		await expect(audited().exists(realKey)).resolves.toBe(true)
+		await expect(runInTest(() => audited().exists(testKey))).resolves.toBe(
+			false,
+		)
+	})
+
+	it('fills a page past the test items in the middle of it', async () => {
+		const partition = 'org-mark'
+		const insert = (day: number) =>
+			repository.insertMany([
+				{
+					actorId: 'actor-1',
+					auditEventId: `mark-${day}`,
+					occurredAt: `2026-02-0${day}`,
+					organizationId: partition,
+				},
+			])
+
+		for (const day of [
+			1,
+			3,
+			6,
+		]) {
+			await insert(day)
+		}
+		for (const day of [
+			2,
+			4,
+			5,
+		]) {
+			await runInTest(() => insert(day))
+		}
+
+		const page = await repository.findPage({
+			pagination: {
+				limit: 2,
+				mode: 'cursor',
+			},
+			partition,
 		})
 
-		expect(after).toMatchObject({
-			is_test: true,
-			name: 'real',
-		})
+		expect(page.data).toHaveLength(2)
+		expect(page.data.every((item) => !item.is_test)).toBe(true)
+		await expect(
+			repository.count({
+				partition,
+			}),
+		).resolves.toBe(3)
+		await expect(
+			runInTest(() =>
+				repository.count({
+					partition,
+				}),
+			),
+		).resolves.toBe(6)
 	})
 })
 

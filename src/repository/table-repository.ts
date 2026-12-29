@@ -30,7 +30,7 @@ import {
 	type Relation,
 	SQL,
 	sql,
-	type Table,
+	Table,
 	type TablesRelationalConfig,
 } from 'drizzle-orm'
 import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core'
@@ -41,10 +41,17 @@ import {
 	withAuditActor,
 } from '@/audit.context.js'
 import type { TableRegistrationInput } from '@/database.adapter.interface.js'
-import { refuseTestMarker, withTestMarker } from '@/test-context.js'
+import {
+	acrossTestMark,
+	IS_TEST_COLUMN,
+	reachableMark,
+	refuseTestMarker,
+	withTestMarker,
+} from '@/test-context.js'
 import { getCurrentTransaction } from '@/transaction.context.js'
 import { withoutUndefined } from '@/write-data.js'
 
+import { enclosed } from './enclosed.js'
 import { entityTracker, trackLoaded } from './entity-tracking.js'
 import {
 	carriesText,
@@ -88,6 +95,7 @@ import type {
 	RepositoryOperators,
 	WhereOperators,
 } from './table-repository.types.js'
+import { markCondition } from './test-mark.js'
 import {
 	firstUpdatedAt,
 	nextUpdatedAt,
@@ -280,6 +288,111 @@ interface DatabaseProxy {
 // ---------------------------------------------------------------------------
 // TableRepository
 // ---------------------------------------------------------------------------
+
+/** Whether a read of the table leaves its test rows out. */
+function marksReads(table: Table): boolean {
+	return markCondition(getTableColumns(table), 'read') !== undefined
+}
+
+/** What {@link keepBoundary} needs of Drizzle's select builder. */
+type OpenSelect = Record<string, (...input: unknown[]) => unknown> & {
+	config: {
+		where?: SQL
+	}
+}
+
+/** The joins that keep a row of the joined table with no row before it. */
+const KEEPING_JOINS = [
+	'fullJoin',
+	'rightJoin',
+]
+const OPEN_JOINS = [
+	...KEEPING_JOINS,
+	'innerJoin',
+	'leftJoin',
+]
+
+/**
+ * Keeps an open select on this side of the test mark, whatever the caller
+ * chains. Every table's mark joins the `where`, and the `on` of the joins it
+ * decides. `is not true`, not `= false`: a side an outer join left empty has
+ * no mark, and its row stays. Drizzle replaces the `where` of the call before,
+ * so the builder's own methods are wrapped.
+ */
+function keepBoundary(query: unknown, table: Table): unknown {
+	const select = query as OpenSelect
+	const where = select.where.bind(select)
+	const marks: SQL[] = []
+	let own: SQL | undefined
+
+	/** The mark of a joined table; a subquery or raw SQL is the caller's. */
+	const markOf = (joined: unknown): SQL | undefined => {
+		const mark = is(joined, Table)
+			? getTableColumns(joined)[IS_TEST_COLUMN]
+			: undefined
+
+		return mark && reachableMark('read') === false
+			? sql`${mark} is not true`
+			: undefined
+	}
+	const keep = (mark: SQL | undefined) => {
+		if (mark) {
+			marks.push(mark)
+			select.config.where = and(own, ...marks)
+		}
+	}
+
+	keep(markOf(table))
+	select.where = (condition) => {
+		where(condition)
+		own = enclosed(select.config.where)
+		select.config.where = and(own, ...marks)
+
+		return select
+	}
+
+	for (const name of OPEN_JOINS) {
+		const join = select[name].bind(select)
+
+		select[name] = (joined, on) => {
+			const mark = markOf(joined)
+			const before = KEEPING_JOINS.includes(name) ? marks : []
+			const guards = [
+				...before,
+				...(mark
+					? [
+							mark,
+						]
+					: []),
+			]
+
+			if (guards.length === 0) {
+				return join(joined, on)
+			}
+
+			join(
+				joined,
+				typeof on === 'function'
+					? (fields: unknown) => and(enclosed(on(fields)), ...guards)
+					: and(enclosed(on as SQL), ...guards),
+			)
+			keep(mark)
+
+			return select
+		}
+	}
+
+	const crossJoin = select.crossJoin.bind(select)
+
+	select.crossJoin = (joined) => {
+		crossJoin(joined)
+		keep(markOf(joined))
+
+		return select
+	}
+
+	return select
+}
 
 export class TableRepository {
 	private readonly _pkColumn: string
@@ -1006,9 +1119,14 @@ export class TableRepository {
 
 		const database = this._database()
 
-		return fields
-			? database.select(fields(getTableColumns(this._table))).from(this._table)
-			: database.select().from(this._table)
+		return keepBoundary(
+			fields
+				? database
+						.select(fields(getTableColumns(this._table)))
+						.from(this._table)
+				: database.select().from(this._table),
+			this._table,
+		)
 	}
 
 	async raw(query: SQL, options?: OpenOptions): Promise<Row[]> {
@@ -1363,7 +1481,7 @@ export class TableRepository {
 					[this._pkColumn]: getTableColumns(this._table)[this._pkColumn],
 				})
 				.from(this._table)
-				.where(this._live(key) as SQL)
+				.where(this._live(key, false, 'write') as SQL)
 				.limit(1)
 
 			throw exists === undefined
@@ -1443,7 +1561,10 @@ export class TableRepository {
 		const unique = [
 			...new Set(ids),
 		]
-		const condition = this._withReader(this._pkIn(unique), readerScope) as SQL
+		const condition = this._withMark(
+			this._withReader(this._pkIn(unique), readerScope),
+			'write',
+		) as SQL
 
 		return this._database().transaction(async (transaction) => {
 			const removed = await (transaction as DatabaseProxy)
@@ -1710,7 +1831,7 @@ export class TableRepository {
 					[column]: null,
 				}),
 			)
-			.where(key)
+			.where(this._withMark(key, 'write') as SQL)
 			.returning()
 
 		if (!row) {
@@ -1950,7 +2071,7 @@ export class TableRepository {
 		}
 
 		const set = this._stampUpdate(options.data, options.touch)
-		const live = this._live(condition) as SQL
+		const live = this._live(condition, false, 'write') as SQL
 
 		// Every key undefined sets nothing: the rows the update would reach
 		// come back as they are, which is what an update of nothing answers.
@@ -1983,7 +2104,9 @@ export class TableRepository {
 			)
 		}
 
-		const chain = database.delete(this._table).where(condition)
+		const chain = database
+			.delete(this._table)
+			.where(this._withMark(condition, 'write') as SQL)
 
 		return returning
 			? chain.returning(this._mapReturning(returning))
@@ -2018,7 +2141,7 @@ export class TableRepository {
 					[column]: sql`now()`,
 				}),
 			)
-			.where(this._live(condition) as SQL)
+			.where(this._live(condition, false, 'write') as SQL)
 			.returning()
 	}
 
@@ -2140,7 +2263,7 @@ export class TableRepository {
 		}
 
 		return (fields) =>
-			filter(fields, reader, this._operators(this._tableName, fields))
+			enclosed(filter(fields, reader, this._operators(this._tableName, fields)))
 	}
 
 	/**
@@ -2172,9 +2295,11 @@ export class TableRepository {
 			...rest,
 			where: ((fields: Record<string, unknown>, operators: never) =>
 				and(
-					typeof where === 'function'
-						? (where(fields as never, operators) as SQL | undefined)
-						: where,
+					enclosed(
+						typeof where === 'function'
+							? (where(fields as never, operators) as SQL | undefined)
+							: where,
+					),
 					sealed(readerScope(fields)),
 				)) as RelationalWhere,
 		}
@@ -2447,20 +2572,61 @@ export class TableRepository {
 	}
 
 	/**
-	 * Adds `deleted_at IS NULL` on a soft-delete table, unless the caller asked
-	 * for removed rows too. Anything else passes through untouched.
+	 * The rows the operation reaches: the live ones of a soft-delete table,
+	 * unless the caller asked for removed rows too, on this side of the test
+	 * mark (`reachableMark`), which no caller opts out of.
 	 */
 	private _live(
 		condition: SQL | undefined,
 		withDeleted?: boolean,
+		access: 'read' | 'write' = 'read',
 	): SQL | undefined {
+		const reachable = this._withMark(condition, access)
+
 		if (!this._softDelete || withDeleted) {
-			return condition
+			return reachable
 		}
 
 		const live = isNull(getTableColumns(this._table)[this._softDelete])
 
-		return condition ? and(condition, live) : live
+		return reachable ? and(reachable, live) : live
+	}
+
+	private _withMark(
+		condition: SQL | undefined,
+		access: 'read' | 'write',
+	): SQL | undefined {
+		const mark = markCondition(getTableColumns(this._table), access)
+
+		return condition && mark ? and(condition, mark) : (condition ?? mark)
+	}
+
+	/**
+	 * Whether the row a `where` matches is a test's, on either side of the
+	 * mark; `undefined` when no row matches. The one question that crosses it,
+	 * and it answers nothing else of the row: what arrives from outside with
+	 * no mark — a provider's webhook — asks it, then does its work inside
+	 * `runInTest` when the row is a test's.
+	 */
+	async isTestRow(options: { where: unknown }): Promise<boolean | undefined> {
+		const mark = getTableColumns(this._table)[IS_TEST_COLUMN]
+		const condition = acrossTestMark(() => this._evaluateWhere(options.where))
+
+		if (!condition) {
+			throw new Error(
+				'[TableRepository] where condition is required for isTestRow',
+			)
+		}
+
+		const [row] = await this._database()
+			.select({
+				isTest: mark ?? sql<boolean>`false`,
+			})
+			.from(this._table)
+			.where(condition)
+			.limit(1)
+
+		return row ? row.isTest === true : undefined
 	}
 
 	/**
@@ -2474,10 +2640,12 @@ export class TableRepository {
 	private _readConfig(
 		config?: ReadConfig,
 	): Record<string, unknown> | undefined {
+		const isMarked = marksReads(this._table)
+
 		if (!config) {
-			return this._softDelete
+			return this._softDelete || isMarked
 				? {
-						where: this._liveWhere(this._softDelete, undefined),
+						where: this._liveWhere(this._softDelete, undefined, isMarked),
 					}
 				: undefined
 		}
@@ -2526,13 +2694,15 @@ export class TableRepository {
 			)
 		}
 
-		if (!this._softDelete || withDeleted) {
+		const softDelete = withDeleted ? undefined : this._softDelete
+
+		if (!softDelete && !isMarked) {
 			return rest
 		}
 
 		return {
 			...rest,
-			where: this._liveWhere(this._softDelete, rest.where),
+			where: this._liveWhere(softDelete, rest.where, isMarked),
 		}
 	}
 
@@ -2776,16 +2946,20 @@ export class TableRepository {
 
 					child.where = ((fields: Record<string, unknown>, operators: never) =>
 						and(
-							typeof where === 'function'
-								? (where(fields as never, operators) as SQL | undefined)
-								: where,
+							enclosed(
+								typeof where === 'function'
+									? (where(fields as never, operators) as SQL | undefined)
+									: where,
+							),
 							sealed(filter(fields)),
 						)) as RelationalWhere
 				}
 			}
 
-			if (softDelete && !relation.one) {
-				child.where = this._liveWhere(softDelete, child.where)
+			const isMarked = marksReads(relation.table)
+
+			if (!relation.one && (softDelete || isMarked)) {
+				child.where = this._liveWhere(softDelete, child.where, isMarked)
 			}
 
 			let isBare = false
@@ -2836,10 +3010,12 @@ export class TableRepository {
 		}
 
 		return (fields) =>
-			filter(
-				localizeFields(fields, relation.i18n, queryLocale, relation.target),
-				reader,
-				this._operators(relation.target, fields),
+			enclosed(
+				filter(
+					localizeFields(fields, relation.i18n, queryLocale, relation.target),
+					reader,
+					this._operators(relation.target, fields),
+				),
 			)
 	}
 
@@ -2969,15 +3145,17 @@ export class TableRepository {
 		fields = this._localized(fields)
 
 		if (typeof where === 'function') {
-			return (where as (fields: unknown, operators: unknown) => SQL)(
-				fields,
-				operators,
+			return enclosed(
+				(where as (fields: unknown, operators: unknown) => SQL)(
+					fields,
+					operators,
+				),
 			)
 		}
 		const isStatement = is(where, SQL)
 
 		if (isStatement) {
-			return where
+			return enclosed(where)
 		}
 
 		// Column equalities: `{ organization_id }` is the common scope, and
@@ -3102,6 +3280,8 @@ export class TableRepository {
 		// nothing and fails the call too.
 		const setWhere = this._live(
 			this._withReader(this._evaluateWhere(options.where), readerScope),
+			false,
+			'write',
 		)
 
 		if (setWhere) {
@@ -3319,7 +3499,11 @@ export class TableRepository {
 		return set
 	}
 
-	private _liveWhere(column: string, where: RelationalWhere) {
+	private _liveWhere(
+		softDelete: string | undefined,
+		where: RelationalWhere,
+		isMarked: boolean,
+	) {
 		return (fields: Record<string, unknown>, operators: WhereOperators) => {
 			const condition =
 				typeof where === 'function'
@@ -3328,9 +3512,14 @@ export class TableRepository {
 							operators,
 						)
 					: where
-			const live = operators.isNull(fields[column] as never)
 
-			return condition ? operators.and(condition as SQL, live) : live
+			return operators.and(
+				enclosed(condition as SQL | undefined),
+				isMarked
+					? operators.eq(fields[IS_TEST_COLUMN] as never, false as never)
+					: undefined,
+				softDelete ? operators.isNull(fields[softDelete] as never) : undefined,
+			)
 		}
 	}
 
@@ -3569,14 +3758,19 @@ export class TableRepository {
 		if (typeof where === 'function') {
 			const columns = getTableColumns(this._table)
 
-			return (
-				where as (fields: unknown, operators: WhereOperators) => SQL | undefined
-			)(
-				this._localized(columns),
-				operators ?? this._operators(this._tableName, columns),
+			return enclosed(
+				(
+					where as (
+						fields: unknown,
+						operators: WhereOperators,
+					) => SQL | undefined
+				)(
+					this._localized(columns),
+					operators ?? this._operators(this._tableName, columns),
+				),
 			)
 		}
-		return where as SQL | undefined
+		return enclosed(where as SQL | undefined)
 	}
 }
 

@@ -122,8 +122,10 @@ describe('I18nService', () => {
 			table: 'school',
 		})
 		expect(queries[0]?.sql).toContain('"school"."deleted_at" is null')
+		expect(queries[0]?.sql).toContain('"school"."is_test" = $2')
 		expect(queries[0]?.params).toEqual([
 			'k',
+			false,
 		])
 	})
 
@@ -214,7 +216,7 @@ describe('I18nService', () => {
 		).toBe(false)
 		expect(await i18n.applyTranslations('school', 'k', 3, {})).toBe(true)
 		expect(queries[0]?.sql).toBe(
-			'update "school" set "name" = CASE WHEN "school"."name" IS NULL THEN NULL ELSE "school"."name" || $1::jsonb || jsonb_build_object($2::text, "school"."name"->>$3::text) END, "name_source_locale" = CASE WHEN "school"."name" IS NULL THEN NULL ELSE $4::text END where ("school"."school_id" = $5 and "school"."i18n_revision" = $6) returning 1 as applied',
+			'update "school" set "name" = CASE WHEN "school"."name" IS NULL THEN NULL ELSE "school"."name" || $1::jsonb || jsonb_build_object($2::text, "school"."name"->>$3::text) END, "name_source_locale" = CASE WHEN "school"."name" IS NULL THEN NULL ELSE $4::text END where ("school"."school_id" = $5 and "school"."i18n_revision" = $6 and "school"."is_test" = $7) returning 1 as applied',
 		)
 		expect(queries[0]?.params).toEqual([
 			'{"en":"School"}',
@@ -223,6 +225,7 @@ describe('I18nService', () => {
 			'pt-br',
 			'k',
 			2,
+			false,
 		])
 		// A language the product does not serve keeps the reference only.
 		expect(queries[1]?.sql).not.toContain('jsonb_build_object')
@@ -366,7 +369,7 @@ describe('I18nService', () => {
 		expect(await i18n.writeCuratedTexts('school', 'k', curated)).toBe(true)
 		expect(await i18n.writeCuratedTexts('school', 'k', curated)).toBe(false)
 		expect(queries[0]?.sql).toBe(
-			'update "school" set "name" = $1::jsonb, "name_source_locale" = $2::text, "i18n_revision" = "school"."i18n_revision" + 1 where ("school"."school_id" = $3 and ("school"."name"->>$4::text) = $5::text and ("school"."name" IS DISTINCT FROM $6::jsonb OR "school"."name_source_locale" IS DISTINCT FROM $7::text)) returning 1 as written',
+			'update "school" set "name" = $1::jsonb, "name_source_locale" = $2::text, "i18n_revision" = "school"."i18n_revision" + 1 where ("school"."school_id" = $3 and ("school"."name"->>$4::text) = $5::text and ("school"."name" IS DISTINCT FROM $6::jsonb OR "school"."name_source_locale" IS DISTINCT FROM $7::text) and "school"."is_test" = $8) returning 1 as written',
 		)
 		expect(JSON.parse(String(queries[0]?.params[0]))).toEqual({
 			$ref: 'Escola',
@@ -380,6 +383,7 @@ describe('I18nService', () => {
 			'Escola',
 			queries[0]?.params[0],
 			'pt-br',
+			false,
 		])
 		expect(
 			await service(fakeClient([]).client).writeCuratedTexts('school', 'k', {}),

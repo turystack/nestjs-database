@@ -2,6 +2,7 @@ import type { SQL, Table } from 'drizzle-orm'
 
 import type { DatabaseServiceRegistry } from '@/database.types.js'
 
+import { enclosed } from './enclosed.js'
 import type {
 	RelatedInRegistry,
 	RepositoryOperators,
@@ -307,7 +308,9 @@ function confinedToWorkspace<TTable extends Table>(
 						] as never),
 					)
 
-		return own === undefined ? confined : operators.and(own, confined as SQL)
+		return own === undefined
+			? confined
+			: operators.and(enclosed(own), confined as SQL)
 	}
 }
 

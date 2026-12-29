@@ -128,6 +128,13 @@ function createDatabase(options?: {
 	selectChain.groupBy = vi.fn(async (..._columns: unknown[]) => selectRows)
 	selectChain.orderBy = vi.fn((..._columns: unknown[]) => selectChain)
 	selectChain.for = vi.fn(async (_strength: string) => selectRows)
+	Object.assign(selectChain, {
+		crossJoin: vi.fn(() => selectChain),
+		fullJoin: vi.fn(() => selectChain),
+		innerJoin: vi.fn(() => selectChain),
+		leftJoin: vi.fn(() => selectChain),
+		rightJoin: vi.fn(() => selectChain),
+	})
 	const from = vi.fn((_table: unknown) => selectChain)
 	const select = vi.fn((_fields: unknown) => ({
 		from,
@@ -1949,10 +1956,16 @@ describe('TableRepository', () => {
 					deleted_at: 'deleted_at',
 				},
 				{
-					and: (...conditions: unknown[]) => [
-						'and',
-						...conditions,
-					],
+					and: (...conditions: unknown[]) => {
+						const given = conditions.filter(Boolean)
+
+						return given.length > 1
+							? [
+									'and',
+									...given,
+								]
+							: given[0]
+					},
 					isNull: (column: unknown) => `${String(column)} is null`,
 				},
 			)

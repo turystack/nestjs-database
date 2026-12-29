@@ -1291,7 +1291,7 @@ describe('the plan', () => {
 			where: (fields, { and, eq, sql }) =>
 				and(
 					eq(fields.invoice_id, invoiceId),
-					sql`exists (select 1 from rel_line as "__related_1" where "__related_1".invoice_id = ${fields.invoice_id} and "__related_1".deleted_at is null and "__related_1".returns_item = ${true})`,
+					sql`exists (select 1 from rel_line as "__related_1" where "__related_1".invoice_id = ${fields.invoice_id} and "__related_1".deleted_at is null and "__related_1".is_test = ${false} and "__related_1".returns_item = ${true})`,
 				),
 		})
 		// The whole table too, where the planner picks a join of its own.
@@ -1301,7 +1301,7 @@ describe('the plan', () => {
 		})
 		await invoice.count({
 			where: (fields, { sql }) =>
-				sql`exists (select 1 from rel_line as "__related_1" where "__related_1".invoice_id = ${fields.invoice_id} and "__related_1".deleted_at is null and "__related_1".returns_item = ${true})`,
+				sql`exists (select 1 from rel_line as "__related_1" where "__related_1".invoice_id = ${fields.invoice_id} and "__related_1".deleted_at is null and "__related_1".is_test = ${false} and "__related_1".returns_item = ${true})`,
 		})
 
 		const plans: string[] = []

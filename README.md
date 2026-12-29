@@ -191,9 +191,12 @@ const invoice = await this.invoice.insert({ organization_id, total_cents }) // i
 
 Every table gets an `is_test` column (`boolean not null default false`; on
 DynamoDB an attribute, absent read as `false`) from the schema builder —
-declaring it by hand is refused. The repository stamps it on insert: `true`
-inside `runInTestContext(work)`, `false` outside; a caller value is refused and
-it never changes after. See
+declaring it by hand is refused. The repository stamps it on insert and it never
+changes after. Outside a test, a test row does not exist: no read returns it and
+no write lands on it, by id included, in every environment. Inside one —
+`runInTest` of `@turystack/nestjs-context` — everything is read and only test
+rows are written. `raw` SQL filters by hand; a provider's webhook asks
+`isTestRow` first. See
 [`src/DATABASE.md`](src/DATABASE.md#test-rows-is_test).
 
 ### A rule over another table

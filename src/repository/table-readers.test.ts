@@ -118,10 +118,15 @@ function createDatabase(rows: Row[] = []) {
 			},
 		]),
 		{
+			crossJoin: vi.fn(() => selectChain),
 			for: vi.fn(async (_strength: string) => []),
+			fullJoin: vi.fn(() => selectChain),
 			groupBy: vi.fn(async () => []),
+			innerJoin: vi.fn(() => selectChain),
+			leftJoin: vi.fn(() => selectChain),
 			limit: vi.fn(() => selectChain),
 			orderBy: vi.fn(() => selectChain),
+			rightJoin: vi.fn(() => selectChain),
 			where: vi.fn((_condition: unknown) => selectChain),
 		},
 	)
@@ -1143,7 +1148,7 @@ describe('a table that declares readers', () => {
 		)
 
 		expect(render(mock.selectChain.where.mock.calls[0]?.[0]).sql).toBe(
-			'"school"."name_en" = $1',
+			'("school"."name_en" = $1 and "school"."is_test" = $2)',
 		)
 	})
 })
@@ -1375,6 +1380,69 @@ describe('the open builders on a table that declares readers', () => {
 		await repository.raw(sql`select 1`)
 
 		expect(mock.database.execute).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe('a reader written as a raw or', () => {
+	const project = pgTable('project', {
+		organization_id: text('organization_id').notNull(),
+		project_id: id('prj'),
+		status: text('status', {
+			enum: [
+				'draft',
+				'open',
+			],
+		}).notNull(),
+		workspace_id: text('workspace_id'),
+	})
+	const readers = defineReaders(project, {
+		team: (fields, reader) =>
+			sql`${fields.organization_id} = ${reader.organization_id} or ${fields.status} = 'open'`,
+	})
+	const OWN = `("project"."organization_id" = $1 or "project"."status" = 'open')`
+
+	it('never undoes what is added beside it, in a read, a count by value or a write', async () => {
+		const mock = createDatabase()
+		const repository = new TableRepository(
+			() => mock.database,
+			'project',
+			project,
+			{
+				readers,
+			} as never,
+		)
+		const reader = {
+			...TEAM,
+			workspace_id: 'wks_1',
+		}
+
+		await repository.count({
+			reader,
+		})
+		await repository.countBy({
+			by: 'status',
+			reader,
+		})
+		await repository.updateMany({
+			data: {
+				status: 'draft',
+			},
+			reader,
+			where: sql`true`,
+		})
+
+		const conditions = [
+			...mock.selectChain.where.mock.calls,
+			...mock.mutationWhere.mock.calls,
+		].map(([condition]) => render(condition).sql)
+
+		expect(conditions).toHaveLength(3)
+
+		for (const condition of conditions) {
+			expect(condition).toContain(
+				`${OWN} and ("project"."workspace_id" is null or`,
+			)
+		}
 	})
 })
 

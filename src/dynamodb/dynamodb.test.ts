@@ -87,6 +87,36 @@ function createFakeConnection(reply: Record<string, unknown> = {}) {
 	}
 }
 
+/** Answers a batch read with every item asked for, and anything else empty. */
+async function foundOrEmpty(command: Sent) {
+	return command.name === 'BatchGet'
+		? {
+				Responses: Object.fromEntries(
+					Object.entries(
+						command.input.RequestItems as Record<
+							string,
+							{
+								Keys: unknown[]
+							}
+						>,
+					).map(([table, { Keys }]) => [
+						table,
+						Keys,
+					]),
+				),
+			}
+		: {}
+}
+
+function sentNamed(
+	handle: ReturnType<typeof createFakeConnection>,
+	name: string,
+): Sent[] {
+	return handle.send.mock.calls
+		.map(([command]) => command as Sent)
+		.filter((command) => command.name === name)
+}
+
 function createRepository(handle: DynamoHandle) {
 	const tables = materializeDynamoSchema({
 		audit_event,
@@ -94,6 +124,9 @@ function createRepository(handle: DynamoHandle) {
 
 	return new DynamoRepository(() => handle, tables.audit_event as DynamoTable)
 }
+
+/** What every write outside a test adds to its condition. */
+const NOT_A_TEST = 'attribute_not_exists(#is_test) OR #is_test <> :is_test'
 
 describe('dynamodb adapter', () => {
 	it('destroys the DynamoDBClient that holds the sockets when the application closes', async () => {
@@ -640,7 +673,7 @@ describe('DynamoRepository writes', () => {
 
 		const input = handle.send.mock.calls[0][0].input
 
-		expect(input.ConditionExpression).toBeUndefined()
+		expect(input.ConditionExpression).toBe(NOT_A_TEST)
 		expect(input.UpdateExpression).toContain('#actorId = :actorId')
 		expect(input.ReturnValues).toBe('ALL_NEW')
 	})
@@ -669,6 +702,7 @@ describe('DynamoRepository writes', () => {
 		expect(input.UpdateExpression).toBe('SET #actorId = :actorId')
 		expect(Object.keys(input.ExpressionAttributeValues)).toEqual([
 			':actorId',
+			':is_test',
 		])
 	})
 
@@ -932,12 +966,12 @@ describe('DynamoRepository batches', () => {
 
 	it('deletes many keys twenty-five per BatchWriteItem', async () => {
 		const handle = createFakeConnection()
-		handle.send.mockResolvedValue({})
+		handle.send.mockImplementation(foundOrEmpty)
 
 		await createRepository(handle).deleteManyByKeys(keys(30))
 
-		const batches = handle.send.mock.calls.map(
-			([command]) =>
+		const batches = sentNamed(handle, 'BatchWrite').map(
+			(command) =>
 				(command.input.RequestItems as Record<string, unknown[]>)[
 					'test-audit_event'
 				],
@@ -992,9 +1026,13 @@ describe('DynamoRepository batches', () => {
 		vi.useFakeTimers()
 
 		const handle = createFakeConnection()
-		handle.send.mockImplementation(async (command: Sent) => ({
-			UnprocessedItems: command.input.RequestItems,
-		}))
+		handle.send.mockImplementation(async (command: Sent) =>
+			command.name === 'BatchGet'
+				? foundOrEmpty(command)
+				: {
+						UnprocessedItems: command.input.RequestItems,
+					},
+		)
 
 		const deleting = createRepository(handle).deleteManyByKeys(keys(3))
 		const settled = expect(deleting).rejects.toThrow(
@@ -1007,13 +1045,14 @@ describe('DynamoRepository batches', () => {
 
 	it('joins the atomic batch inside a transaction instead of sending', async () => {
 		const connection = createFakeConnection()
+		connection.send.mockImplementation(foundOrEmpty)
 
 		await dynamoTransaction.run(connection, async (handle) => {
 			await createRepository(handle as DynamoHandle).deleteManyByKeys(keys(2))
 		})
 
-		expect(connection.send).toHaveBeenCalledTimes(1)
-		expect(connection.send.mock.calls[0][0].input.TransactItems).toEqual([
+		expect(connection.send).toHaveBeenCalledTimes(2)
+		expect(connection.send.mock.calls[1][0].input.TransactItems).toEqual([
 			{
 				Delete: {
 					Key: key(0),
@@ -1303,7 +1342,7 @@ describe('DynamoRepository findPage', () => {
 				occurredAt: '2026-01-01',
 				organizationId: 'org-1',
 			},
-			Limit: 2,
+			Limit: 100,
 		})
 		expect(page.data).toHaveLength(2)
 		expect(page.meta.has_more).toBe(true)
@@ -1815,7 +1854,7 @@ describe('DynamoRepository insert', () => {
 		const input = handle.send.mock.calls[0][0].input
 
 		expect(handle.send.mock.calls[0][0].name).toBe('Update')
-		expect(input.ConditionExpression).toBeUndefined()
+		expect(input.ConditionExpression).toBe(NOT_A_TEST)
 		expect(input.Key).toEqual({
 			occurredAt: '2026-01-01',
 			organizationId: 'org-1',
@@ -1829,6 +1868,7 @@ describe('DynamoRepository insert', () => {
 			'#a1': 'auditEventId',
 			'#a2': 'version',
 			'#a3': 'is_test',
+			'#is_test': 'is_test',
 		})
 		expect(input.ExpressionAttributeValues[':v3']).toBe(false)
 	})
@@ -1964,7 +2004,7 @@ describe('DynamoRepository de-duplication', () => {
 
 	it('deletes a repeated key once, and writes the last of a repeated item', async () => {
 		const handle = createFakeConnection()
-		handle.send.mockResolvedValue({})
+		handle.send.mockImplementation(foundOrEmpty)
 		const repository = createRepository(handle)
 
 		await repository.deleteManyByKeys([
@@ -1985,10 +2025,10 @@ describe('DynamoRepository de-duplication', () => {
 		])
 
 		expect(
-			handle.send.mock.calls[0][0].input.RequestItems['test-audit_event'],
+			handle.send.mock.calls[1][0].input.RequestItems['test-audit_event'],
 		).toHaveLength(1)
 		expect(
-			handle.send.mock.calls[1][0].input.RequestItems['test-audit_event'],
+			handle.send.mock.calls[2][0].input.RequestItems['test-audit_event'],
 		).toEqual([
 			{
 				PutRequest: {
@@ -2324,7 +2364,7 @@ describe('DynamoRepository update(entity)', () => {
 
 		expect(result).toBe(loaded)
 		expect(input).toMatchObject({
-			ConditionExpression: 'attribute_exists(#key) AND #version = :version',
+			ConditionExpression: `attribute_exists(#key) AND #version = :version AND (${NOT_A_TEST})`,
 			Key: {
 				orgId: 'org-1',
 				profileId: 'p-1',
@@ -2337,6 +2377,7 @@ describe('DynamoRepository update(entity)', () => {
 			'#a0': 'name',
 			'#a1': 'updated_by',
 			'#a2': 'updated_at',
+			'#is_test': 'is_test',
 			'#key': 'orgId',
 			'#version': 'updated_at',
 		})
@@ -2344,6 +2385,7 @@ describe('DynamoRepository update(entity)', () => {
 			':a0': 'Bia',
 			':a1': 'user-9',
 			':a2': '2026-06-01T12:00:00.000Z',
+			':is_test': true,
 			':version': LOADED,
 		})
 		// Refreshed from the written item, with a fresh snapshot.
@@ -2412,6 +2454,7 @@ describe('DynamoRepository update(entity)', () => {
 		expect(updateInput(handle).ExpressionAttributeValues).toEqual({
 			':a0': 2,
 			':a1': ahead + 1,
+			':is_test': true,
 			':version': ahead,
 		})
 		expect(loaded.updated_at).toBe(ahead + 1)
@@ -2456,7 +2499,9 @@ describe('DynamoRepository update(entity)', () => {
 
 		const input = updateInput(handle)
 
-		expect(input.ConditionExpression).toBe('attribute_exists(#key)')
+		expect(input.ConditionExpression).toBe(
+			`attribute_exists(#key) AND (${NOT_A_TEST})`,
+		)
 		expect(input.UpdateExpression).toBe('SET #a0 = :a0')
 		expect(loaded.label).toBe('b')
 	})
@@ -2679,7 +2724,7 @@ describe('DynamoRepository update(entity)', () => {
 			sent[3],
 		]) {
 			expect(update.ConditionExpression).toBe(
-				'attribute_not_exists(#version) OR #version < :version',
+				`(attribute_not_exists(#version) OR #version < :version) AND (${NOT_A_TEST})`,
 			)
 			expect(update.ExpressionAttributeValues).toMatchObject({
 				':version': '2026-06-01T12:00:00.000Z',
@@ -2845,6 +2890,10 @@ describe('DynamoRepository version moves strictly forward', () => {
 							return stored === given
 						}
 
+						if (operator === '<>') {
+							return stored !== given
+						}
+
 						return (
 							typeof stored === typeof given &&
 							(stored as number | string) < (given as number | string)
@@ -2971,7 +3020,7 @@ describe('DynamoRepository version moves strictly forward', () => {
 			}),
 		])
 		expect(updates[1]).toMatchObject({
-			ConditionExpression: '#version = :current',
+			ConditionExpression: `(#version = :current) AND (${NOT_A_TEST})`,
 			ExpressionAttributeValues: {
 				':current': NOW,
 				':version': NOW + 1,
@@ -2998,11 +3047,11 @@ describe('DynamoRepository version moves strictly forward', () => {
 		const updates = sentOf(handle, 'Update')
 
 		expect(updates[0].ConditionExpression).toBe(
-			'attribute_not_exists(#version) OR #version < :version',
+			`(attribute_not_exists(#version) OR #version < :version) AND (${NOT_A_TEST})`,
 		)
 		// A clock behind the stored version (another writer's) is not enough.
 		expect(updates[1]).toMatchObject({
-			ConditionExpression: '#version = :current',
+			ConditionExpression: `(#version = :current) AND (${NOT_A_TEST})`,
 			ExpressionAttributeValues: {
 				':current': NOW + 5,
 				':version': NOW + 6,
@@ -3024,7 +3073,7 @@ describe('DynamoRepository version moves strictly forward', () => {
 		})
 
 		expect(sentOf(fresh.handle, 'Update')[0]).toMatchObject({
-			ConditionExpression: 'attribute_not_exists(#key)',
+			ConditionExpression: `(attribute_not_exists(#key)) AND (${NOT_A_TEST})`,
 			ExpressionAttributeValues: {
 				':version': 42,
 			},
@@ -3082,7 +3131,7 @@ describe('DynamoRepository version moves strictly forward', () => {
 		)[0].Update
 
 		expect(update).toMatchObject({
-			ConditionExpression: '#version = :current',
+			ConditionExpression: `(#version = :current) AND (${NOT_A_TEST})`,
 			ExpressionAttributeValues: {
 				':current': NOW,
 				':version': NOW + 1,
@@ -3105,7 +3154,7 @@ describe('DynamoRepository version moves strictly forward', () => {
 					Update: Record<string, unknown>
 				}[]
 			)[0].Update.ConditionExpression,
-		).toBe('attribute_not_exists(#key)')
+		).toBe(`(attribute_not_exists(#key)) AND (${NOT_A_TEST})`)
 	})
 
 	it("updateById refuses a caller's updated_at, as on PostgreSQL", async () => {
@@ -3210,7 +3259,7 @@ describe('DynamoRepository version moves strictly forward', () => {
 		await repository.update(loaded)
 
 		expect(sentOf(handle, 'Update')[0]).toMatchObject({
-			ConditionExpression: 'attribute_exists(#key) AND #version = :version',
+			ConditionExpression: `attribute_exists(#key) AND #version = :version AND (${NOT_A_TEST})`,
 			ExpressionAttributeValues: {
 				':version': foreign,
 			},
@@ -3270,10 +3319,10 @@ describe('DynamoRepository version moves strictly forward', () => {
 		const updates = sentOf(handle, 'Update')
 
 		expect(updates[0].ConditionExpression).toBe(
-			'attribute_exists(#key) AND (attribute_not_exists(#version) OR #version < :version)',
+			`(attribute_exists(#key) AND (attribute_not_exists(#version) OR #version < :version)) AND (${NOT_A_TEST})`,
 		)
 		expect(updates[1].ConditionExpression).toBe(
-			'attribute_exists(#key) AND (#version = :current)',
+			`(attribute_exists(#key) AND (#version = :current)) AND (${NOT_A_TEST})`,
 		)
 		expect(store.item?.updated_at).toBe(NOW + 1)
 

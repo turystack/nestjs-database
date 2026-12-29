@@ -10,6 +10,8 @@ import {
 } from '@/audit.context.js'
 import {
 	IS_TEST_COLUMN,
+	isInTestContext,
+	reachableMark,
 	refuseTestMarker,
 	withTestMarker,
 } from '@/test-context.js'
@@ -180,6 +182,8 @@ type UpdateParts = {
 }
 
 const BATCH_WRITE_MAX = 25
+/** The least a page reads on by, where test items may be left out. */
+const READ_ON_MIN = 100
 const BATCH_GET_MAX = 100
 
 /**
@@ -797,11 +801,7 @@ export class DynamoRepository {
 	async findById(key: Row): Promise<Row | undefined> {
 		const item = await this._get(key)
 
-		if (!item) {
-			return item
-		}
-
-		return this.toEntity(item)
+		return item && this._reaches(item, 'read') ? this.toEntity(item) : undefined
 	}
 
 	async findByIdOrThrow(key: Row, error: Error | (() => Error)): Promise<Row> {
@@ -815,6 +815,17 @@ export class DynamoRepository {
 	}
 
 	async findManyByKeys(keys: Row[]): Promise<Row[]> {
+		return (await this._getMany(keys))
+			.filter((item) => this._reaches(item, 'read'))
+			.map((item) => this.toEntity(item))
+	}
+
+	private async _getMany(
+		keys: Row[],
+		options: {
+			isConsistent?: boolean
+		} = {},
+	): Promise<Row[]> {
 		const handle = this._getHandle()
 		const table = this._tableName(handle)
 		const found: Row[] = []
@@ -826,6 +837,9 @@ export class DynamoRepository {
 				'read',
 				{
 					[table]: {
+						...(options.isConsistent && {
+							ConsistentRead: true,
+						}),
 						Keys: batch,
 					},
 				},
@@ -846,11 +860,13 @@ export class DynamoRepository {
 			)
 		}
 
-		return found.map((item) => this.toEntity(item))
+		return found
 	}
 
 	async exists(key: Row): Promise<boolean> {
-		return (await this._get(key)) !== undefined
+		const item = await this._get(key)
+
+		return item !== undefined && this._reaches(item, 'read')
 	}
 
 	/**
@@ -903,7 +919,7 @@ export class DynamoRepository {
 		const result = await this._queryFromCursor(
 			handle,
 			{
-				...this._keyCondition(input),
+				...this._readable(this._keyCondition(input)),
 				...(decoded?.key
 					? {
 							ExclusiveStartKey: decoded.key,
@@ -1004,12 +1020,14 @@ export class DynamoRepository {
 			},
 		)
 
-		// One item past the page says whether another follows. The key
-		// condition is the only condition, so every item read is returned —
-		// but a read also stops at 1 MB, short of `Limit`, and says so with a
-		// `LastEvaluatedKey`. Reading on from it until the page is full or the
-		// path ends is what keeps a large item from ending the listing early.
+		// One item past the page says whether another follows. A read returns
+		// fewer than `Limit` when it stops at 1 MB or when test items were left
+		// out, and says so with a `LastEvaluatedKey`. Reading on from it until the
+		// page is full or the path ends is what keeps a large item, or a run of
+		// test ones, from ending the listing early.
 		const fetched: Row[] = []
+		const readOn = this._skipsTestItems() ? READ_ON_MIN : 1
+		let limit = pagination.limit + 1
 		let startKey: Row | undefined = boundary
 
 		do {
@@ -1018,11 +1036,13 @@ export class DynamoRepository {
 			const result = await this._queryFromCursor(
 				handle,
 				{
-					...this._keyCondition({
-						index: input.index,
-						partition: input.partition,
-						sort,
-					}),
+					...this._readable(
+						this._keyCondition({
+							index: input.index,
+							partition: input.partition,
+							sort,
+						}),
+					),
 					...(startKey
 						? {
 								ExclusiveStartKey: startKey,
@@ -1033,7 +1053,7 @@ export class DynamoRepository {
 								IndexName: input.index,
 							}
 						: {}),
-					Limit: pagination.limit + 1 - fetched.length,
+					Limit: limit,
 					ScanIndexForward: (direction === 'asc') !== reverse,
 					TableName: this._tableName(handle),
 				},
@@ -1042,6 +1062,9 @@ export class DynamoRepository {
 
 			fetched.push(...((result.Items ?? []) as Row[]))
 			startKey = result.LastEvaluatedKey as Row | undefined
+			// `Limit` counts the items left out too: past the first read, a small
+			// one would cost a request per test item.
+			limit = Math.max(readOn, pagination.limit + 1 - fetched.length)
 		} while (startKey && fetched.length <= pagination.limit)
 
 		const more = fetched.length > pagination.limit
@@ -1109,7 +1132,7 @@ export class DynamoRepository {
 		const handle = this._getHandle()
 		const result = await handle.client.send(
 			new handle.sdk.QueryCommand({
-				...this._keyCondition(input),
+				...this._readable(this._keyCondition(input)),
 				...(input.index
 					? {
 							IndexName: input.index,
@@ -1249,14 +1272,7 @@ export class DynamoRepository {
 				return this.toEntity(item)
 			}
 
-			const result = await handle.client.send(
-				new handle.sdk.UpdateCommand({
-					...this._updateInput(handle, parts),
-					ReturnValues: 'ALL_NEW',
-				}),
-			)
-
-			return this.toEntity((result.Attributes as Row | undefined) ?? item)
+			return this.toEntity((await this._sendUpdate(handle, parts)) ?? item)
 		}
 
 		if (handle.enqueue) {
@@ -1366,6 +1382,15 @@ export class DynamoRepository {
 			sets.push(`#${attribute} = :${attribute}`)
 		}
 
+		// A missing key is created here, and what a test creates is a test's.
+		if (this._table.attributes[IS_TEST_COLUMN] && isInTestContext()) {
+			names[`#${IS_TEST_COLUMN}`] = IS_TEST_COLUMN
+			values[`:${IS_TEST_COLUMN}`] = true
+			sets.push(
+				`#${IS_TEST_COLUMN} = if_not_exists(#${IS_TEST_COLUMN}, :${IS_TEST_COLUMN})`,
+			)
+		}
+
 		const parts: UpdateParts = {
 			key,
 			names,
@@ -1381,14 +1406,7 @@ export class DynamoRepository {
 			return this.toEntity(await this._sendVersioned(handle, type, parts))
 		}
 
-		const result = await handle.client.send(
-			new handle.sdk.UpdateCommand({
-				...this._updateInput(handle, parts),
-				ReturnValues: 'ALL_NEW',
-			}),
-		)
-
-		return this.toEntity(result.Attributes as Row)
+		return this.toEntity((await this._sendUpdate(handle, parts)) as Row)
 	}
 
 	/**
@@ -1525,7 +1543,7 @@ export class DynamoRepository {
 		if (sets.length === 0 && removes.length === 0) {
 			const item = await this._get(key)
 
-			if (!item) {
+			if (!item || !this._reaches(item, 'write')) {
 				throw new RecordNotFoundError(this._table.name)
 			}
 
@@ -1544,6 +1562,14 @@ export class DynamoRepository {
 			names['#version'] = UPDATED_AT_ATTRIBUTE
 			values[':version'] = loaded
 			conditions.push('#version = :version')
+		}
+
+		const guard = this._writeGuard()
+
+		if (guard) {
+			Object.assign(names, guard.names)
+			Object.assign(values, guard.values)
+			conditions.push(`(${guard.condition})`)
 		}
 
 		const expression = [
@@ -1578,9 +1604,9 @@ export class DynamoRepository {
 				throw error
 			}
 
-			const exists = await this._get(key)
+			const current = await this._get(key)
 
-			throw exists === undefined
+			throw current === undefined || !this._reaches(current, 'write')
 				? new RecordNotFoundError(this._table.name)
 				: new DatabaseStaleRecordError(this._table.name)
 		}
@@ -1597,24 +1623,42 @@ export class DynamoRepository {
 			)
 		}
 
-		const result = await handle.client.send(
-			new handle.sdk.DeleteCommand({
-				Key: key,
-				ReturnValues: 'ALL_OLD',
-				TableName: this._tableName(handle),
-			}),
-		)
+		const guard = this._writeGuard()
+		let removed: Row | undefined
 
-		if (!result.Attributes) {
+		try {
+			const result = await handle.client.send(
+				new handle.sdk.DeleteCommand({
+					...(guard && {
+						ConditionExpression: guard.condition,
+						ExpressionAttributeNames: guard.names,
+						ExpressionAttributeValues: guard.values,
+					}),
+					Key: key,
+					ReturnValues: 'ALL_OLD',
+					TableName: this._tableName(handle),
+				}),
+			)
+
+			removed = result.Attributes as Row | undefined
+		} catch (error) {
+			if (!isConditionRefusal(error)) {
+				throw error
+			}
+		}
+
+		if (!removed) {
 			throw new RecordNotFoundError(this._table.name)
 		}
 
-		return this.toEntity(result.Attributes as Row)
+		return this.toEntity(removed)
 	}
 
 	async deleteManyByKeys(input: Row[]): Promise<void> {
 		const handle = this._getHandle()
-		const keys = uniqueBy(input, (key) => this._keyString(key))
+		const keys = await this._writableKeys(
+			uniqueBy(input, (key) => this._keyString(key)),
+		)
 
 		// Inside a transaction the deletes join the atomic batch like any other
 		// write; nothing is returned, so there is nothing to wait for.
@@ -1740,7 +1784,143 @@ export class DynamoRepository {
 	 * left out, and so is a name or value map nothing refers to — the engine
 	 * refuses an unused one.
 	 */
-	private _updateInput(handle: DynamoHandle, parts: UpdateParts): Row {
+	/** Whether the operation reaches an item, by its mark; absent reads as `false`. */
+	private _reaches(item: Row, access: 'read' | 'write'): boolean {
+		const reachable = this._table.attributes[IS_TEST_COLUMN]
+			? reachableMark(access)
+			: undefined
+
+		return (
+			reachable === undefined || (item[IS_TEST_COLUMN] === true) === reachable
+		)
+	}
+
+	private _skipsTestItems(): boolean {
+		return (
+			this._table.attributes[IS_TEST_COLUMN] !== undefined &&
+			reachableMark('read') === false
+		)
+	}
+
+	/** A key condition with the test items left out, outside a test. */
+	private _readable(condition: Row): Row {
+		if (!this._skipsTestItems()) {
+			return condition
+		}
+
+		return {
+			...condition,
+			ExpressionAttributeNames: {
+				...(condition.ExpressionAttributeNames as Row),
+				'#is_test': IS_TEST_COLUMN,
+			},
+			ExpressionAttributeValues: {
+				...(condition.ExpressionAttributeValues as Row),
+				':is_test': true,
+			},
+			FilterExpression:
+				'attribute_not_exists(#is_test) OR #is_test <> :is_test',
+		}
+	}
+
+	/**
+	 * What a write is conditioned on: outside a test, that the item is not a
+	 * test's; inside, that it is one or does not exist yet.
+	 */
+	private _writeGuard():
+		| {
+				condition: string
+				names: Record<string, string>
+				values: Row
+		  }
+		| undefined {
+		if (!this._table.attributes[IS_TEST_COLUMN]) {
+			return undefined
+		}
+
+		const partition = `#is_test__${this._table.key.partition}`
+		const values = {
+			':is_test': true,
+		}
+
+		return reachableMark('write')
+			? {
+					condition: `attribute_not_exists(${partition}) OR #is_test = :is_test`,
+					names: {
+						'#is_test': IS_TEST_COLUMN,
+						[partition]: this._table.key.partition,
+					},
+					values,
+				}
+			: {
+					condition: 'attribute_not_exists(#is_test) OR #is_test <> :is_test',
+					names: {
+						'#is_test': IS_TEST_COLUMN,
+					},
+					values,
+				}
+	}
+
+	/**
+	 * The keys a batch delete may remove: a batch takes no condition, so the
+	 * items are read first. The mark never changes, so the answer holds.
+	 */
+	private async _writableKeys(keys: Row[]): Promise<Row[]> {
+		if (!this._table.attributes[IS_TEST_COLUMN]) {
+			return keys
+		}
+
+		const items = await this._getMany(keys, {
+			isConsistent: true,
+		})
+		const writable = new Set(
+			items
+				.filter((item) => this._reaches(item, 'write'))
+				.map((item) => this._keyString(item)),
+		)
+
+		return keys.filter((key) => writable.has(this._keyString(key)))
+	}
+
+	/** One update with no version: an item across the mark is not found. */
+	private async _sendUpdate(
+		handle: DynamoHandle,
+		parts: UpdateParts,
+	): Promise<Row | undefined> {
+		try {
+			const result = await handle.client.send(
+				new handle.sdk.UpdateCommand({
+					...this._updateInput(handle, parts),
+					ReturnValues: 'ALL_NEW',
+				}),
+			)
+
+			return result.Attributes as Row | undefined
+		} catch (error) {
+			throw isConditionRefusal(error)
+				? new RecordNotFoundError(this._table.name)
+				: error
+		}
+	}
+
+	private _updateInput(handle: DynamoHandle, input: UpdateParts): Row {
+		const guard = this._writeGuard()
+		const parts: UpdateParts = guard
+			? {
+					...input,
+					condition: input.condition
+						? `(${input.condition}) AND (${guard.condition})`
+						: guard.condition,
+					names: {
+						...input.names,
+						...guard.names,
+					},
+					values: {
+						...input.values,
+						...guard.values,
+					},
+				}
+			: input
 		const expression = [
 			parts.sets.length > 0 ? `SET ${parts.sets.join(', ')}` : '',
 			parts.removes.length > 0 ? `REMOVE ${parts.removes.join(', ')}` : '',
@@ -1932,7 +2112,7 @@ export class DynamoRepository {
 		for (let retry = 0; retry < VERSION_RETRIES; retry += 1) {
 			const current = await this._get(parts.key, true)
 
-			if (!current && mustExist) {
+			if (current ? !this._reaches(current, 'write') : mustExist) {
 				throw new RecordNotFoundError(this._table.name)
 			}
 

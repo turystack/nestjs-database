@@ -6,7 +6,6 @@ import {
 	IS_TEST_COLUMN,
 	isInTestContext,
 	registerTestContextReader,
-	runInTestContext,
 } from '@/test-context.js'
 import { outsideTransaction } from '@/transaction.context.js'
 
@@ -29,6 +28,7 @@ import type {
 	InferRow,
 } from '@/dynamodb/schema-builder.types.dynamodb.js'
 import { TableRepository } from '@/repository/table-repository.js'
+import { runInTest } from '@/testing/run-in-test.js'
 
 afterEach(() => {
 	registerTestContextReader(undefined)
@@ -39,10 +39,10 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('the test context', () => {
-	it('is off by default and on inside runInTestContext, across awaits', async () => {
+	it('is off by default and on inside runInTest, across awaits', async () => {
 		expect(isInTestContext()).toBe(false)
 
-		const seen = await runInTestContext(async () => {
+		const seen = await runInTest(async () => {
 			const before = isInTestContext()
 
 			await new Promise((resolve) => setTimeout(resolve, 1))
@@ -61,12 +61,12 @@ describe('the test context', () => {
 	})
 
 	it('returns what the callback returns, sync or async', async () => {
-		expect(runInTestContext(() => 7)).toBe(7)
-		await expect(runInTestContext(async () => 'done')).resolves.toBe('done')
+		expect(runInTest(() => 7)).toBe(7)
+		await expect(runInTest(async () => 'done')).resolves.toBe('done')
 	})
 
 	it('survives outsideTransaction: a write escaping the rollback is still a test write', async () => {
-		const inside = await runInTestContext(() =>
+		const inside = await runInTest(() =>
 			outsideTransaction(async () => isInTestContext()),
 		)
 
@@ -140,7 +140,12 @@ function createPostgresDatabase() {
 			insert: vi.fn(() => ({
 				values,
 			})),
-			transaction: (work: (transaction: unknown) => unknown) => work(undefined),
+			transaction: (work: (transaction: unknown) => unknown) =>
+				work({
+					insert: () => ({
+						values,
+					}),
+				}),
 			update: vi.fn(() => ({
 				set,
 			})),
@@ -220,7 +225,7 @@ describe('is_test on PostgreSQL', () => {
 
 		const inside = postgresRepository()
 
-		await runInTestContext(() =>
+		await runInTest(() =>
 			inside.repository.insert({
 				order_id: orderId(1),
 				status: 'new',
@@ -237,7 +242,7 @@ describe('is_test on PostgreSQL', () => {
 	it('stamps every row of insertMany, upsert and upsertMany', async () => {
 		const { repository, values } = postgresRepository()
 
-		await runInTestContext(async () => {
+		await runInTest(async () => {
 			await repository.insertMany([
 				{
 					order_id: orderId(1),
@@ -285,7 +290,7 @@ describe('is_test on PostgreSQL', () => {
 	it('never changes it on an upsert conflict: the default set leaves it out', async () => {
 		const { onConflictDoUpdate, repository } = postgresRepository()
 
-		await runInTestContext(() =>
+		await runInTest(() =>
 			repository.upsert({
 				data: {
 					order_id: orderId(1),
@@ -308,7 +313,7 @@ describe('is_test on PostgreSQL', () => {
 	it('never changes it on update, even inside a test context', async () => {
 		const { repository, set } = postgresRepository()
 
-		await runInTestContext(() =>
+		await runInTest(() =>
 			repository.updateById(orderId(1), {
 				status: 'paid',
 			}),
@@ -516,7 +521,7 @@ describe('is_test on DynamoDB', () => {
 			session_id: 's1',
 			user_id: 'u1',
 		})
-		await runInTestContext(() =>
+		await runInTest(() =>
 			repository.insert({
 				session_id: 's2',
 				user_id: 'u1',
@@ -534,7 +539,7 @@ describe('is_test on DynamoDB', () => {
 	it('stamps every item of insertMany', async () => {
 		const handle = createDynamoHandle()
 
-		await runInTestContext(() =>
+		await runInTest(() =>
 			dynamoRepository(handle).insertMany([
 				{
 					session_id: 's1',
@@ -571,7 +576,7 @@ describe('is_test on DynamoDB', () => {
 	it('writes it on the first upsert only: if_not_exists, so an item never changes mark', async () => {
 		const handle = createDynamoHandle()
 
-		await runInTestContext(() =>
+		await runInTest(() =>
 			dynamoRepository(handle).upsert({
 				session_id: 's1',
 				user_id: 'u1',
@@ -636,10 +641,10 @@ describe('is_test on DynamoDB', () => {
 		expect(handle.send).not.toHaveBeenCalled()
 	})
 
-	it('never changes it on updateById, even inside a test context', async () => {
+	it('marks what updateById creates inside a test, and never changes a mark', async () => {
 		const handle = createDynamoHandle()
 
-		await runInTestContext(() =>
+		await runInTest(() =>
 			dynamoRepository(handle).updateById(
 				{
 					session_id: 's1',
@@ -650,9 +655,9 @@ describe('is_test on DynamoDB', () => {
 			),
 		)
 
-		expect(sentInput(handle).input.ExpressionAttributeNames).toEqual({
-			'#user_id': 'user_id',
-		})
+		expect(sentInput(handle).input.UpdateExpression).toBe(
+			'SET #user_id = :user_id, #is_test = if_not_exists(#is_test, :is_test)',
+		)
 	})
 
 	it('reads an item without the attribute as false, and keeps a stored true', async () => {
@@ -680,9 +685,11 @@ describe('is_test on DynamoDB', () => {
 			user_id: 'u1',
 		})
 		await expect(
-			dynamoRepository(marked).findById({
-				session_id: 's1',
-			}),
+			runInTest(() =>
+				dynamoRepository(marked).findById({
+					session_id: 's1',
+				}),
+			),
 		).resolves.toMatchObject({
 			is_test: true,
 		})

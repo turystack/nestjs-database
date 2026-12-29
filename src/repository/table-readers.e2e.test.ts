@@ -527,6 +527,34 @@ describe('readers against a real Postgres', () => {
 		).toBe(false)
 	})
 
+	it("keeps to the reader when the caller's raw SQL carries an or", async () => {
+		await placePartner('a1', 'org_a')
+		await placePartner('b1', 'org_b')
+
+		const options = {
+			reader: ORG_A,
+			where: () => sql`1 = 1 or 1 = 2`,
+		}
+
+		expect(names(await partner.findMany(options))).toEqual([
+			'a1',
+		])
+		expect(await partner.count(options)).toBe(1)
+
+		const page = await partner.findPage({
+			...options,
+			pagination: {
+				limit: 10,
+				mode: 'page',
+				page: 1,
+			},
+		} as never)
+
+		expect(names(page.data)).toEqual([
+			'a1',
+		])
+	})
+
 	it('filters invoices by team and by person', async () => {
 		await seedMany(invoice, [
 			{

@@ -1,5 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks'
-
 /**
  * The column every table carries, declared by the schema builder and stamped
  * by the repository — never by a schema author, never by a caller.
@@ -21,42 +19,13 @@ export type IsTestIsDeclaredByTheBuilder =
 /** Answers whether the operation in flight belongs to a test run. */
 export type TestContextReader = () => boolean
 
-/**
- * The marker set by {@link runInTestContext}. Its own storage, so nothing else
- * this package keeps per operation — the transaction, its hooks — changes
- * shape, and leaving a transaction (`outsideTransaction`) does not leave the
- * test context: a write that escapes the rollback is still a test write.
- */
-const testContextStorage = new AsyncLocalStorage<true>()
-
 let reader: TestContextReader | undefined
 
 /**
- * Runs `work` as part of a test run: every row the repository inserts while
- * it runs — awaited calls, hooks queued for the commit, nested transactions —
- * is written with `is_test = true`.
- *
- * The one way a row becomes a test row. A request middleware that has already
- * validated the run wraps `next()` in it; an event handler replaying a run's
- * event wraps the use case. Calling it again inside is a no-op: there is no
- * way to leave a test context from inside one.
- *
- * @example
- * ```ts
- * import { runInTestContext } from '@turystack/nestjs-database'
- *
- * await runInTestContext(() => createOrganization.execute(input))
- * ```
- */
-export function runInTestContext<T>(work: () => T): T {
-	return testContextStorage.run(true, work)
-}
-
-/**
- * Registers a second source of the answer, for a context the caller keeps
- * itself — the same inversion as `registerAuditActor`, so this package never
- * depends on the one that knows about requests. `isInTestContext()` is true
- * when either source says so; pass `undefined` to remove the reader.
+ * Hands this package the answer. `ContextModule` of `@turystack/nestjs-context`
+ * registers it at boot, from `runInTest`: the operation's context says what is
+ * a test, and this package never depends on the one that knows about requests.
+ * `undefined` removes it, and with no reader nothing is a test.
  */
 export function registerTestContextReader(
 	next: TestContextReader | undefined,
@@ -64,9 +33,42 @@ export function registerTestContextReader(
 	reader = next
 }
 
-/** Whether the operation in flight belongs to a test run. */
+/** Whether the operation in flight belongs to a test. */
 export function isInTestContext(): boolean {
-	return testContextStorage.getStore() === true || reader?.() === true
+	return reader?.() === true
+}
+
+let isAcross = false
+
+/**
+ * Builds a condition that reaches both sides of the mark, the tables of its
+ * `related` included. Only the building: `build` returns SQL and awaits
+ * nothing, so no other operation runs while it does.
+ */
+export function acrossTestMark<T>(build: () => T): T {
+	isAcross = true
+
+	try {
+		return build()
+	} finally {
+		isAcross = false
+	}
+}
+
+/**
+ * The value of `is_test` an operation reaches, or `undefined` when it reaches
+ * both. Outside a test, a test row does not exist: no read returns it and no
+ * write lands on it. Inside one, everything is read — a test uses the real
+ * catalog — and only test rows are written.
+ */
+export function reachableMark(access: 'read' | 'write'): boolean | undefined {
+	if (isAcross) {
+		return undefined
+	}
+
+	const isTest = isInTestContext()
+
+	return isTest && access === 'read' ? undefined : isTest
 }
 
 /**
@@ -87,7 +89,7 @@ export function refuseTestMarker(
 	}
 
 	throw new Error(
-		`[nestjs-database] "${tableName}" was given ${IS_TEST_COLUMN}, which no caller writes: the repository stamps it on insert from the test context (runInTestContext) and it never changes afterwards — drop it from the data`,
+		`[nestjs-database] "${tableName}" was given ${IS_TEST_COLUMN}, which no caller writes: the repository stamps it on insert from the test context (runInTest of @turystack/nestjs-context) and it never changes afterwards — drop it from the data`,
 	)
 }
 

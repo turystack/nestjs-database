@@ -70,7 +70,6 @@ export {
 	IS_TEST_COLUMN,
 	isInTestContext,
 	registerTestContextReader,
-	runInTestContext,
 } from '@/test-context.js'
 export {
 	getCurrentTransaction,

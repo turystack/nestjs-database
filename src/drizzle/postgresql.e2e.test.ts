@@ -16,7 +16,6 @@ import {
 import { DatabaseModule } from '@/database.module.js'
 import { DatabaseService } from '@/database.service.js'
 import { InjectRepository } from '@/inject-repository.js'
-import { runInTestContext } from '@/test-context.js'
 import { onAfterCommit, onBeforeCommit } from '@/transaction.context.js'
 import { Transactional } from '@/transactional.js'
 
@@ -29,6 +28,7 @@ import {
 import { RecordNotFoundError } from '@/repository/table-repository.errors.js'
 import { TableRepository } from '@/repository/table-repository.js'
 import type { WhereOperators } from '@/repository/table-repository.types.js'
+import { runInTest } from '@/testing/run-in-test.js'
 
 /** A cursor refusal whose operator-only `detail` names `text`. */
 const refusedWith = (text: string) =>
@@ -2111,10 +2111,11 @@ describe('upsertMany against a real Postgres', () => {
 		expect(await order_item.count()).toBe(0)
 	})
 
-	it('refuses past the bind-parameter ceiling with its own error — set and where counted — and fills it exactly', async () => {
+	it('refuses past the bind-parameter ceiling with its own error — set and where counted — and fills it', async () => {
 		const placed = await placeOrder()
-		// Five parameters a row — four columns and the stamped is_test: 13 107
-		// rows is 65 535, the ceiling exactly.
+		// Five parameters a row — four columns and the stamped is_test — and one
+		// for the conflict's own side of the test mark: 13 106 rows is 65 531,
+		// the most that fits under 65 535.
 		const rows = (n: number) =>
 			Array.from(
 				{
@@ -2125,17 +2126,17 @@ describe('upsertMany against a real Postgres', () => {
 
 		await expect(
 			order_item.upsertMany({
-				data: rows(13_108),
+				data: rows(13_107),
 				target: [
 					'order_item_id',
 				],
 			}),
-		).rejects.toThrow('would bind 65540 parameters for 13108 rows')
+		).rejects.toThrow('would bind 65536 parameters for 13107 rows')
 
-		// The rows fit; the three values of the set and the one of where do not.
+		// The rows fit; the three values of the set and the two of where do not.
 		await expect(
 			order_item.upsertMany({
-				data: rows(13_107),
+				data: rows(13_106),
 				set: {
 					order_id: placed.id,
 					quantity: 1,
@@ -2144,14 +2145,14 @@ describe('upsertMany against a real Postgres', () => {
 				target: [
 					'order_item_id',
 				],
-				where: (fields: Record<string, never>, { gt }: WhereOperators) =>
-					gt(fields.quantity, 0),
+				where: (fields: Record<string, never>, { and, gt }: WhereOperators) =>
+					and(gt(fields.quantity, 0), gt(fields.quantity, -1)),
 			}),
-		).rejects.toThrow('would bind 65539 parameters for 13107 rows')
+		).rejects.toThrow('would bind 65536 parameters for 13106 rows')
 		expect(await order_item.count()).toBe(0)
 
 		const written = await order_item.upsertMany({
-			data: rows(13_107),
+			data: rows(13_106),
 			returning: {
 				order_item_id: true,
 			},
@@ -2160,8 +2161,8 @@ describe('upsertMany against a real Postgres', () => {
 			],
 		})
 
-		expect(written).toHaveLength(13_107)
-		expect(await order_item.count()).toBe(13_107)
+		expect(written).toHaveLength(13_106)
+		expect(await order_item.count()).toBe(13_106)
 	})
 
 	it('moves a row across tenants without where — the documented hazard — and refuses it with the scope', async () => {
@@ -3316,25 +3317,27 @@ describe('is_test against a real Postgres', () => {
 
 	it('writes false outside a test context and true inside, and reads it back as a boolean', async () => {
 		const real = await placeOrder()
-		const test = await runInTestContext(() => placeOrder())
+		const test = await runInTest(() => placeOrder())
 
 		expect(await marks()).toEqual({
 			[real.id]: false,
 			[test.id]: true,
 		})
 		await expect(
-			order.findById(test.id, {
-				columns: {
-					is_test: true,
-				},
-			}),
+			runInTest(() =>
+				order.findById(test.id, {
+					columns: {
+						is_test: true,
+					},
+				}),
+			),
 		).resolves.toEqual({
 			is_test: true,
 		})
 	})
 
 	it('marks what a transaction inserts inside a test context', async () => {
-		await runInTestContext(() => service.insertThenCountRaw())
+		await runInTest(() => service.insertThenCountRaw())
 
 		expect(Object.values(await marks())).toEqual([
 			true,
@@ -3342,7 +3345,7 @@ describe('is_test against a real Postgres', () => {
 	})
 
 	it('marks every row of insertMany and upsertMany inside a test context', async () => {
-		await runInTestContext(async () => {
+		await runInTest(async () => {
 			await order.insertMany([
 				{
 					status: 'NEW',
@@ -3374,44 +3377,262 @@ describe('is_test against a real Postgres', () => {
 		])
 	})
 
-	it('never changes on update, upsert or soft delete, inside a test context or out', async () => {
-		const real = await placeOrder()
-		const test = await runInTestContext(() => placeOrder())
+	/** The open builder, as this file's loosely typed repository leaves it. */
+	type OpenQuery = PromiseLike<Record<string, unknown>[]> & {
+		crossJoin: (table: unknown, on?: unknown) => OpenQuery
+		fullJoin: (table: unknown, on?: unknown) => OpenQuery
+		innerJoin: (table: unknown, on?: unknown) => OpenQuery
+		leftJoin: (table: unknown, on?: unknown) => OpenQuery
+		rightJoin: (table: unknown, on?: unknown) => OpenQuery
+		where: (condition: unknown) => OpenQuery
+	}
 
-		await runInTestContext(async () => {
-			await order.updateById(real.id, {
-				status: 'PAID',
-			})
-			await order.upsert({
-				data: {
-					order_id: real.id,
-					status: 'SHIPPED',
-					total: 5,
-				},
-				target: [
-					'order_id',
-				],
-			})
+	const rowsOf = async () => await (order.query() as OpenQuery)
+
+	it('hides a test row from every read outside a test, by id included', async () => {
+		const real = await placeOrder()
+		const test = await runInTest(() => placeOrder())
+		const byTest = {
+			where: (fields: Record<string, unknown>, { eq }: WhereOperators) =>
+				eq(fields.order_id as never, test.id),
+		} as never
+		const idsOf = (rows: unknown) =>
+			(
+				rows as {
+					id?: string
+					order_id: string
+				}[]
+			)
+				.map((row) => row.id ?? row.order_id)
+				.sort()
+
+		await expect(order.findById(test.id)).resolves.toBeUndefined()
+		await expect(order.findFirst(byTest)).resolves.toBeUndefined()
+		await expect(order.exists(byTest)).resolves.toBe(false)
+		await expect(order.count()).resolves.toBe(1)
+		await expect(order.count(byTest)).resolves.toBe(0)
+		expect(idsOf(await order.findMany())).toEqual([
+			real.id,
+		])
+		expect(
+			idsOf(
+				await order.findMany({
+					withDeleted: true,
+				} as never),
+			),
+		).toEqual([
+			real.id,
+		])
+		expect(idsOf(await rowsOf())).toEqual([
+			real.id,
+		])
+		expect(
+			idsOf(
+				await (order.query() as OpenQuery)
+					.where(sql`true`)
+					.where(sql`1 = 1 or 1 = 2`),
+			),
+		).toEqual([
+			real.id,
+		])
+
+		// Inside a test, both sides are read: a test uses the real catalog.
+		await runInTest(async () => {
+			expect(idsOf(await order.findMany())).toEqual(
+				[
+					real.id,
+					test.id,
+				].sort(),
+			)
+			await expect(order.count()).resolves.toBe(2)
+			expect(idsOf(await rowsOf())).toHaveLength(2)
 		})
-		await order.updateById(test.id, {
-			status: 'PAID',
-		})
-		await order.upsert({
-			data: {
-				order_id: test.id,
-				status: 'SHIPPED',
-				total: 5,
+	})
+
+	it('keeps the test rows of a joined table and of a many relation out', async () => {
+		const real = await placeOrder()
+		const item = {
+			order_id: real.id,
+			quantity: 1,
+			sku: 'real',
+		}
+
+		await order_item.insert(item)
+		await runInTest(() =>
+			order_item.insert({
+				...item,
+				sku: 'test',
+			}),
+		)
+
+		const tables = materializeSchema(databaseSchema(createSchemaBuilder()))
+		const joined = await (
+			order.query((columns: Record<string, unknown>) => ({
+				id: columns.order_id,
+				sku: tables.order_item.sku,
+			})) as OpenQuery
+		).leftJoin(
+			tables.order_item,
+			sql`${tables.order_item.order_id} = ${tables.order.order_id}`,
+		)
+
+		expect(joined.map((row) => row.sku)).toEqual([
+			'real',
+		])
+
+		const found = (await order.findById(real.id, {
+			with: {
+				items: true,
 			},
-			target: [
-				'order_id',
-			],
+		} as never)) as unknown as {
+			items: {
+				sku: string
+			}[]
+		}
+
+		expect(found.items.map((row) => row.sku)).toEqual([
+			'real',
+		])
+	})
+
+	it('keeps every kind of join on its side, and the rows an outer join leaves alone', async () => {
+		const real = await placeOrder()
+		const test = await runInTest(() => placeOrder())
+		const tables = materializeSchema(databaseSchema(createSchemaBuilder()))
+		const item = (order_id: string, sku: string) => ({
+			order_id,
+			quantity: 1,
+			sku,
 		})
-		await order.softDeleteById(test.id)
+
+		await order_item.insert(item(real.id, 'real'))
+		await order_item.insert(item(test.id, 'orphan'))
+		await runInTest(() => order_item.insert(item(real.id, 'test')))
+
+		const matches = sql`${tables.order_item.order_id} = ${tables.order.order_id}`
+		const skus = async (
+			join: 'crossJoin' | 'fullJoin' | 'innerJoin' | 'rightJoin',
+			condition?: unknown,
+		) => {
+			const joined = (
+				order.query((columns: Record<string, unknown>) => ({
+					id: columns.order_id,
+					sku: tables.order_item.sku,
+				})) as OpenQuery
+			)[join](tables.order_item, join === 'crossJoin' ? undefined : matches)
+
+			return (await (condition ? joined.where(condition) : joined))
+				.map((row) => `${row.id === real.id ? 'real' : row.id}:${row.sku}`)
+				.sort()
+		}
+
+		expect(await skus('innerJoin')).toEqual([
+			'real:real',
+		])
+		// The real line of a test order: its order does not exist, it does.
+		for (const join of [
+			'rightJoin',
+			'fullJoin',
+		] as const) {
+			expect(await skus(join)).toEqual([
+				'null:orphan',
+				'real:real',
+			])
+		}
+		expect(await skus('crossJoin', sql`true or false`)).toEqual([
+			'real:orphan',
+			'real:real',
+		])
+	})
+
+	it('writes on its own side only: neither reaches the other, and no mark changes', async () => {
+		const real = await placeOrder()
+		const test = await runInTest(() => placeOrder())
+		const attempts = (id: string) => [
+			() =>
+				order.updateById(id, {
+					status: 'PAID',
+				}),
+			() => order.softDeleteById(id),
+			() => order.deleteById(id),
+			() =>
+				order.upsert({
+					data: {
+						order_id: id,
+						status: 'SHIPPED',
+						total: 5,
+					},
+					target: [
+						'order_id',
+					],
+				}),
+		]
+
+		for (const attempt of attempts(test.id)) {
+			await expect(attempt()).rejects.toThrow()
+		}
+		for (const attempt of attempts(real.id)) {
+			await expect(runInTest(attempt)).rejects.toThrow()
+		}
+
+		const everyRow = {
+			data: {
+				status: 'VOID',
+			},
+			where: () => sql`true`,
+		} as never
+
+		expect(await order.updateMany(everyRow)).toHaveLength(1)
+		expect(await runInTest(() => order.updateMany(everyRow))).toHaveLength(1)
+		await order.purgeMany({
+			where: () => sql`true`,
+		} as never)
 
 		expect(await marks()).toEqual({
-			[real.id]: false,
 			[test.id]: true,
 		})
+	})
+
+	it('answers whose a row is across the mark, and nothing for no row', async () => {
+		const real = await placeOrder()
+		const test = await runInTest(() => placeOrder())
+		const ask = (id: string) =>
+			order.isTestRow({
+				where: (fields: Record<string, unknown>, { eq }: WhereOperators) =>
+					eq(fields.order_id as never, id),
+			})
+
+		await expect(ask(real.id)).resolves.toBe(false)
+		await expect(ask(test.id)).resolves.toBe(true)
+		await expect(ask(crypto.randomUUID())).resolves.toBeUndefined()
+
+		// Through a relation too: the row it hangs from is on the same side.
+		await runInTest(() =>
+			order_item.insert({
+				order_id: test.id,
+				quantity: 1,
+				sku: 'theirs',
+			}),
+		)
+		await expect(
+			order_item.isTestRow({
+				where: (_fields: unknown, { related }: never) =>
+					(
+						related as {
+							order: {
+								some: (condition: unknown) => unknown
+							}
+						}
+					).order.some(
+						(
+							fields: {
+								order_id: never
+							},
+							{ eq }: WhereOperators,
+						) => eq(fields.order_id, test.id),
+					),
+			}),
+		).resolves.toBe(true)
 	})
 
 	it('refuses a caller value and writes nothing', async () => {

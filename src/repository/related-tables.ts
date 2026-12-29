@@ -41,6 +41,7 @@ import type {
 	RepositoryOperators,
 	WhereOperators,
 } from './table-repository.types.js'
+import { markCondition } from './test-mark.js'
 
 import { i18nMetaOf } from '@/i18n/i18n.column.js'
 import { queryLocale } from '@/i18n/i18n.locale.js'
@@ -318,6 +319,7 @@ function relatedRows(
 			),
 		),
 		softDelete ? isNull(fields[softDelete] as Column) : undefined,
+		markCondition(fields, 'read'),
 		// Parenthesised: a raw `a or b` would otherwise undo the join.
 		condition && sql`(${condition})`,
 	)

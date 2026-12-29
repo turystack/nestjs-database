@@ -398,7 +398,7 @@ related.seller.none((_seller, { related }) =>
 - **A null key** has no related row: `some` leaves the row out, `none` keeps it.
 - **Removed rows do not count**, in `some` or in `none`, at any level, in a `one` relation too — unlike `with`, which reads the row a `one` points at. `related.lines.some(undefined, { withDeleted: true })` counts them, for that relation alone: neither the levels inside it nor the read's own `withDeleted` carry over.
 - **The `readers` of the related table are not applied.** `related` answers whether the row comes in and returns nothing of the other table, so the call needs no reader for it — but whether a row matched can tell the caller something about a row it cannot read. When that matters, write the scope in the callback.
-- An i18n field of the related table is its column in the reader's locale, as in any `where`. `is_test` is not filtered, as no read filters it.
+- An i18n field of the related table is its column in the reader's locale, as in any `where`. Outside a test, its test rows do not count either, in `some` or in `none` — see [Test rows](#test-rows-is_test).
 - `targetWhere` (the predicate of a partial index) takes Drizzle's operators alone: Postgres accepts no subquery there. DynamoDB has none of this.
 
 `never()` is the condition no row meets, for the branch that must match nothing; `not(never())` matches every row, and inside an `or` it adds nothing. A write whose `where` is `never()` runs and reaches no row.
@@ -504,31 +504,47 @@ The row type has `is_test: boolean`. Constraint callbacks see the column, so a p
 
 **Declaring it by hand is refused**, not merged. The type is a compile error, and `materialize*` throws at boot: `table "organization" declares "is_test", which every table gets from the schema builder … — delete the declaration`. Two places spelling one column drift: a hand-written nullable `is_test`, or one defaulting to `true`, would quietly change what every sweeper and cleanup reads.
 
-**The repository writes it; a caller never does.**
+### What an operation reaches
 
-- **Insert.** `insert`, `insertMany`, `upsert` and `upsertMany` stamp `is_test` on every row: `true` inside a test context, `false` outside.
-- **Never after.** Updates never touch it: `updateById`, `updateMany`, soft delete and restore. An upsert's default `set` leaves it out, and the DynamoDB `upsert` writes it with `if_not_exists`. So a conflict, inside a test run or out, keeps the mark the first insert gave. One exception: DynamoDB `insertMany` is a batch put, which overwrites the whole item, mark included.
-- **Around the repository, nothing is stamped.** A write through `raw`, `query()` or `DatabaseService.raw` gets the column default, `false`, even inside a test context.
-- **A caller value is refused.** An `is_test` in `data` or `set` throws before any query: `"order" was given is_test, which no caller writes …`. The write types leave it out too, and the runtime check catches a spread of a read row, which the type does not see. An `undefined` value counts as absent. It is refused rather than dropped: a caller writing it believes it is marking a row, and a silent drop would let that belief ship.
+Whether an operation is a test comes from `@turystack/nestjs-context`: `ContextModule` registers the answer at boot, and `runInTest(scope, work)` opens it. **Outside a test, a test row does not exist**, in every environment:
 
-### Marking an operation as a test run
+| | Reads | Writes to an existing row |
+|---|---|---|
+| Outside a test | `is_test = false` only | `is_test = false` only |
+| Inside a test | both — a test uses the real catalog | `is_test = true` only |
+
+- **By id included.** `findById` of a test row is `undefined`, its `updateById` is a `RecordNotFoundError`, and an upsert that conflicts with it fails with `RecordNotCreatedError`. No option opts out, `withDeleted` included.
+- **Every read**: `findPage` and its total, `count`, `countBy`, `exists`, `lock`, the rows of a `many` relation in `with`, `related`, and the translation queue. A `one` relation reads the row it points at, as with soft delete.
+- **`query()`** carries the rule for its root and for every table it joins, whatever is chained after; a side an outer join leaves empty stays. A subquery written by hand is the caller's. **`raw` and `DatabaseService.raw` do not**: SQL written by hand names the column itself — ``and ${fields.is_test} = false``.
+- **DynamoDB** filters queries — a `query()` page may come short, or empty with `has_more`, where test items were left out; `findPage` reads on until it is full — and conditions every write; `deleteManyByKeys` reads the items first, since a batch takes no condition.
+- **No reader, no test.** Without `ContextModule`, every operation is a real one.
+
+**A caller's raw `or`** never reaches past the rule, the soft delete or the [readers](#readers): a condition that carries one is parenthesised before the filters are added.
+
+### What arrives with no mark
+
+An event, a schedule run by a test and a stream record carry the mark. A provider's webhook does not, so it asks whose the row is, then does its work on that side:
 
 ```ts
-import { isInTestContext, runInTestContext } from '@turystack/nestjs-database'
+const isTest = await this.invoiceRepository.isTestRow({
+  where: (fields, { eq }) => eq(fields.provider_payment_id, payment.id),
+})
 
-// A middleware that validated the run's key wraps the rest of the request:
-use(request, response, next) {
-  runInTestContext(() => next())
+if (isTest) {
+  return runInTest({}, () => this.confirmPayment.execute(input))
 }
-
-// An event handler replaying a run's event wraps the use case:
-await runInTestContext(() => this.createOrganization.execute(input))
 ```
 
-- `runInTestContext(work)` runs `work`, and everything it awaits, in the test context, then returns what `work` returns. That covers the transaction, its commit hooks and `outsideTransaction`. It is `AsyncLocalStorage`, in its own storage: there is no way to leave the context from inside, and nesting changes nothing.
-- `isInTestContext()` is the reader the repository uses.
-- `registerTestContextReader(reader)` adds a second source for a context the caller keeps itself, as `registerAuditActor` does. The answer is true when either says so; `undefined` removes the reader.
-- `IS_TEST_COLUMN` is `'is_test'`, the key a lib names instead of the string.
+`isTestRow` is the one read that crosses the mark, its `related` included, and it answers nothing else of the row: `true`, `false`, or `undefined` when no row matches. PostgreSQL only; on DynamoDB the stream record brings the mark.
+
+### Who writes the mark
+
+- **Insert.** `insert`, `insertMany`, `upsert` and `upsertMany` stamp `is_test` on every row: `true` inside a test, `false` outside. DynamoDB `updateById` stamps it on the item it creates.
+- **Never after.** Updates, soft delete, restore and an upsert's conflict keep the mark the first insert gave. One exception: DynamoDB `insertMany` is a batch put, which overwrites the whole item, mark included.
+- **Around the repository, nothing is stamped.** A write through `raw` or `DatabaseService.raw` gets the column default, `false`, even inside a test.
+- **A caller value is refused.** An `is_test` in `data` or `set` throws before any query: `"order" was given is_test, which no caller writes …`. The write types leave it out too, and the runtime check catches a spread of a read row, which the type does not see. An `undefined` value counts as absent. It is refused rather than dropped: a caller writing it believes it is marking a row, and a silent drop would let that belief ship.
+
+For a lib: `isInTestContext()` is what the repository asks, `registerTestContextReader(reader)` is how `ContextModule` answers it (`undefined` removes it), and `IS_TEST_COLUMN` is `'is_test'`.
 
 ## Transactions
 
@@ -818,7 +834,7 @@ the other's types and never installs the peer behind it.
 | `onBeforeCommit` / `onAfterCommit` / `getCurrentTransaction` / `transactionState` | Transaction hooks |
 | `outsideTransaction(work)` | Runs `work` on the connection, apart from the transaction in flight — a write that must survive its rollback (a failed attempt counted) |
 | `registerAuditActor` / `currentAuditActor` / `AuditActorReader` | Who the write is attributed to |
-| `runInTestContext(work)` / `isInTestContext()` / `registerTestContextReader(reader)` / `TestContextReader` / `IS_TEST_COLUMN` | Marks an operation as a test run, so its inserts are `is_test = true` — see [Test rows](#test-rows-is_test) |
+| `isInTestContext()` / `registerTestContextReader(reader)` / `TestContextReader` / `IS_TEST_COLUMN` | Whether the operation is a test, as `@turystack/nestjs-context` answers it — see [Test rows](#test-rows-is_test) |
 | `RecordNotFoundError` / `RecordNotCreatedError` | Typed repository errors (`code`: `record_not_found` / `record_not_created`) |
 | `generateId(prefix)` / `isId(value, prefix?)` / `idPrefixOf(value)` / `idTimestamp(id)` / `PrefixedId<'inv'>` | The id format of `@turystack/fields/id`, re-exported — `generateId` for fixtures, mocks and tests; the repository makes a row's key. See [Ids](#ids) |
 | `RESERVED_ID_PREFIXES` | The prefixes a library's own table owns, with that table and library |
@@ -1057,7 +1073,7 @@ Every read and every write by `where` also takes `reader` — required on a tabl
 | `count({ index?, partition, sort? })` | Within one partition. There is no table-wide count |
 | `insert` / `upsert` | `insert` fails with `ConflictError` (`database.duplicate_key`; in a transaction, `database.transaction_conflict`) on an existing key. `upsert` is one `UpdateItem`: every declared attribute set or removed as a put would, but `created_by` and `is_test` kept from the first write (`if_not_exists`) and `updated_by` stamped. A declared `updated_at` moves strictly forward, as below; a caller's `updated_at` is written only on a new key and restamped over an existing one. Inside a transaction it reads the version first (one consistent read) and conditions the queued update on it, so a write landing in between cancels the batch (`database.transaction_conflict`) |
 | `insertMany` | `BatchWriteItem`, 25 per call — takes no condition, so it overwrites (the `is_test` mark included), and its `updated_at` (the clock, or the caller's) is not checked against the item it replaces: it is the seed/import path, not one to run beside `update(entity)` |
-| `updateById(key, data)` | One `UpdateItem` `SET`, `updated_by` stamped, `is_test` refused — a missing key is created. A declared `updated_at` moves strictly forward, as below, and a caller's `updated_at` is refused, as on PostgreSQL |
+| `updateById(key, data)` | One `UpdateItem` `SET`, `updated_by` stamped, `is_test` refused — a missing key is created, with the mark of the operation. A declared `updated_at` moves strictly forward, as below, and a caller's `updated_at` is refused, as on PostgreSQL |
 | `update(entity, { touch? })` | Writes back a loaded `TrackedEntity`, as on PostgreSQL — see below |
 | `deleteById(key)` / `deleteManyByKeys(keys)` | The item it removed / nothing — a batch delete cannot say what existed |
 | `toEntity(item)` | Hydrates with the registered entity, as every read and write does |

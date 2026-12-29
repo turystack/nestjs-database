@@ -23,6 +23,7 @@ import type {
 	TranslationValues,
 } from '@/i18n/i18n.service.js'
 import { I18N_REFERENCE_KEY } from '@/i18n/i18n.types.js'
+import { markCondition } from '@/repository/test-mark.js'
 
 type Row = Record<string, unknown>
 
@@ -67,11 +68,13 @@ export class PostgresI18nStore {
 		const live = target.registration?.softDelete
 			? isNull(columns[target.registration.softDelete] as never)
 			: undefined
+		const reachable = markCondition(columns, 'read')
 		const [row] = (
 			await this._database().execute(
 				sql`select * from ${target.table} where ${and(
 					eq(columns[target.primaryKey] as never, rowId),
 					live,
+					reachable,
 				)} limit 1`,
 			)
 		).rows
@@ -201,6 +204,7 @@ export class PostgresI18nStore {
 			sql`update ${target.table} set ${sql.join(assignments, sql`, `)} where ${and(
 				eq(columns[target.primaryKey] as never, rowId),
 				eq(columns[target.meta.revision] as never, revision),
+				markCondition(columns, 'write'),
 			)} returning 1 as applied`,
 		)
 
@@ -328,6 +332,7 @@ export class PostgresI18nStore {
 				eq(columns[target.primaryKey] as never, rowId),
 				...references,
 				sql`(${sql.join(changes, sql` OR `)})`,
+				markCondition(columns, 'write'),
 			)} returning 1 as written`,
 		)
 
@@ -356,6 +361,7 @@ export class PostgresI18nStore {
 		const live = target.registration?.softDelete
 			? isNull(columns[target.registration.softDelete] as never)
 			: undefined
+		const reachable = markCondition(columns, 'read')
 		const missing = sql.join(
 			Object.values(target.meta.fields).map((field) => {
 				const locales = `{${field.locales.join(',')}}`
@@ -372,6 +378,7 @@ export class PostgresI18nStore {
 				sql`select ${key} as row_id, ${columns[target.meta.revision] as never} as revision from ${target.table} where ${and(
 					sql`(${missing})`,
 					live,
+					reachable,
 					after === undefined ? undefined : sql`${key} > ${after}`,
 				)} order by ${key} limit ${batch}`,
 			)

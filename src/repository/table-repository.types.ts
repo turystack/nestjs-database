@@ -1354,6 +1354,15 @@ export interface TableRepositoryBase<
 		>,
 	): Promise<boolean>
 
+	/**
+	 * Whether the row `where` matches is a test's, on either side of the test
+	 * mark; `undefined` when none matches. For what arrives with no mark — a
+	 * provider's webhook — to run inside `runInTest` when the row is a test's.
+	 */
+	isTestRow(options: {
+		where: WhereInput<TTable, RelatedOf<TSchema, TFields, TTables>>
+	}): Promise<boolean | undefined>
+
 	insert<TReturning extends ReturningColumns<TTable> | undefined = undefined>(
 		data: CreateInput<TTable>,
 		options?: InsertOptions<
