@@ -83,6 +83,16 @@ const databaseRelations = defineDatabaseRelations(
 				],
 			}),
 		})),
+		itemRelations: relations(tables.order_item, ({ one }) => ({
+			product: one(tables.product, {
+				fields: [
+					tables.order_item.sku,
+				],
+				references: [
+					tables.product.name,
+				],
+			}),
+		})),
 		orderRelations: relations(tables.order, ({ many }) => ({
 			items: many(tables.order_item),
 		})),
@@ -741,6 +751,84 @@ describe('findPage on PostgreSQL', () => {
 		)
 	})
 
+	it('sorts by a column of a to-one relation, under the name relatedSort gives it', () => {
+		expectTypeOf(() =>
+			auditLog.findPage({
+				pagination: page,
+				relatedSort: {
+					order_status: ({ order }) => order.status,
+					removed: (related) => related.order.deleted_at,
+				},
+				sort: [
+					{
+						direction: 'desc',
+						field: 'order_status',
+					},
+					{
+						direction: 'asc',
+						field: 'message',
+					},
+				],
+			}),
+		).returns.resolves.toEqualTypeOf<
+			PaginatedResponse<Registry['schema']['audit_log']['$inferSelect']>
+		>()
+	})
+
+	it('refuses a name relatedSort does not declare, and what is no column of a to-one relation', () => {
+		expectTypeOf(() =>
+			auditLog.findPage({
+				pagination: page,
+				relatedSort: {
+					order_status: ({ order }) => order.status,
+				},
+				sort: [
+					{
+						direction: 'desc',
+						// @ts-expect-error — neither a column nor a declared name
+						field: 'order_state',
+					},
+				],
+			}),
+		)
+		expectTypeOf(() =>
+			auditLog.findPage({
+				pagination: page,
+				relatedSort: {
+					// @ts-expect-error — order has no such column
+					total: ({ order }) => order.total,
+				},
+			}),
+		)
+		expectTypeOf(() =>
+			auditLog.findPage({
+				pagination: page,
+				relatedSort: {
+					// @ts-expect-error — a string names nothing
+					order_status: () => 'order.status',
+				},
+			}),
+		)
+		expectTypeOf(() =>
+			order.findPage({
+				pagination: page,
+				relatedSort: {
+					// @ts-expect-error — items is to-many: a row has no single sku
+					sku: ({ items }) => items.sku,
+				},
+			}),
+		)
+		expectTypeOf(() =>
+			orderItem.findPage({
+				pagination: page,
+				relatedSort: {
+					// @ts-expect-error — specs is JSON, which has no order
+					specs: ({ product }) => product.specs,
+				},
+			}),
+		)
+	})
+
 	it('returns the query-dsl envelope of entities', () => {
 		expectTypeOf(() =>
 			order.findPage({
@@ -822,6 +910,230 @@ describe('countBy on PostgreSQL', () => {
 				by: 'status',
 				// @ts-expect-error — a count has no page
 				pagination: page,
+			}),
+		)
+	})
+})
+
+describe('aggregate on PostgreSQL', () => {
+	it('types each row by what the call reads', () => {
+		expectTypeOf(() =>
+			product.aggregate({
+				avg: [
+					'views',
+				],
+				by: [
+					'name',
+					'status',
+				],
+				count: true,
+				max: [
+					'created_at',
+					'launched_on',
+				],
+				min: [
+					'total_cents',
+				],
+				sum: [
+					'total_cents',
+					'unit_price',
+					'views',
+				],
+			}),
+		).returns.resolves.toEqualTypeOf<
+			{
+				avg: {
+					views: number | null
+				}
+				by: {
+					name: string
+					status: 'draft' | 'live' | null
+				}
+				count: number
+				max: {
+					created_at: Date
+					launched_on: string | null
+				}
+				min: {
+					total_cents: number
+				}
+				sum: {
+					total_cents: number
+					unit_price: string
+					views: bigint
+				}
+			}[]
+		>()
+	})
+
+	it('answers exactly one row without by, its extremes null over no row', () => {
+		expectTypeOf(() =>
+			product.aggregate({
+				avg: [
+					'total_cents',
+				],
+				max: [
+					'created_at',
+				],
+			}),
+		).returns.resolves.toEqualTypeOf<
+			[
+				{
+					avg: {
+						total_cents: number | null
+					}
+					max: {
+						created_at: Date | null
+					}
+				},
+			]
+		>()
+	})
+
+	it('names periods and conditional counts, and sorts by what it reads', () => {
+		expectTypeOf(() =>
+			product.aggregate({
+				by: {
+					day: {
+						column: 'created_at',
+						unit: 'day',
+					},
+					state: 'status',
+				},
+				count: {
+					active: (fields, { eq }) => eq(fields.active, true),
+					all: true,
+					live: {
+						status: 'live',
+					},
+				},
+				limit: 10,
+				sort: [
+					{
+						direction: 'desc',
+						field: 'count.active',
+					},
+					{
+						direction: 'asc',
+						field: 'by.day',
+					},
+				],
+				timeZone: 'America/Sao_Paulo',
+				where: {
+					name: 'x',
+				},
+			}),
+		).returns.resolves.toEqualTypeOf<
+			{
+				by: {
+					day: string
+					state: 'draft' | 'live' | null
+				}
+				count: {
+					active: number
+					all: number
+					live: number
+				}
+			}[]
+		>()
+	})
+
+	it('refuses what no database could answer', () => {
+		expectTypeOf(() =>
+			product.aggregate({
+				sum: [
+					// @ts-expect-error — text does not add up
+					'name',
+				],
+			}),
+		)
+		expectTypeOf(() =>
+			product.aggregate({
+				avg: [
+					// @ts-expect-error — a date has no average
+					'created_at',
+				],
+			}),
+		)
+		expectTypeOf(() =>
+			product.aggregate({
+				max: [
+					// @ts-expect-error — a boolean has no maximum
+					'active',
+				],
+			}),
+		)
+		expectTypeOf(() =>
+			product.aggregate({
+				sum: [
+					// @ts-expect-error — not a column
+					'missing',
+				],
+			}),
+		)
+		expectTypeOf(() =>
+			product.aggregate({
+				by: [
+					// @ts-expect-error — not a column
+					'missing',
+				],
+				count: true,
+			}),
+		)
+		expectTypeOf(() =>
+			product.aggregate({
+				by: [
+					// @ts-expect-error — JSON is not one value
+					'specs',
+				],
+				count: true,
+			}),
+		)
+		expectTypeOf(() =>
+			product.aggregate({
+				// @ts-expect-error — a text has no day
+				by: {
+					day: {
+						column: 'name',
+						unit: 'day',
+					},
+				},
+				count: true,
+				timeZone: 'UTC',
+			}),
+		)
+		expectTypeOf(() =>
+			// @ts-expect-error — a day needs its time zone
+			product.aggregate({
+				by: {
+					day: {
+						column: 'created_at',
+						unit: 'day',
+					},
+				},
+				count: true,
+			}),
+		)
+		expectTypeOf(() =>
+			product.aggregate({
+				by: [
+					'status',
+				],
+				count: true,
+				sort: [
+					{
+						direction: 'desc',
+						// @ts-expect-error — the call reads no such sum
+						field: 'sum.total_cents',
+					},
+				],
+			}),
+		)
+		expectTypeOf(() =>
+			product.aggregate({
+				count: true,
+				// @ts-expect-error — the table has no soft delete
+				withDeleted: true,
 			}),
 		)
 	})

@@ -25,6 +25,7 @@ Typed database module for NestJS: a schema builder, one repository per table inj
 - **One repository per table**, injected by its name and typed from the schema.
 - **Rows as entities:** reads come back as the class of the domain, with soft delete applied.
 - **Lists in one call:** `findPage` takes the filters, the sort and the pagination of `@turystack/query-dsl`.
+- **Counts and sums in one query:** `aggregate` groups, counts and adds up in Postgres, instead of loading the rows to do it.
 - **Transactions by decorator:** `@Transactional` wraps a use case.
 - **Only the driver you use:** each one is an optional peer.
 
@@ -148,6 +149,23 @@ export class ListOrdersUseCase {
 }
 ```
 
+`relatedSort` lets the list sort by a column of a to-one relation too, in the same
+statement. Each entry gives a name of the API to a column of the relation:
+
+```ts
+return this.memberRepository.findPage({
+  relatedSort: {
+    expires_at: ({ subscription }) => subscription.expires_at,
+    organization_name: ({ organization }) => organization.name,
+  },
+  sort: query.sort, // [{ field: 'expires_at', direction: 'asc' }]
+  pagination: query.pagination, // by page or by cursor
+})
+```
+
+A member with no subscription stays in the list and comes last. A to-many
+relation does not compile. See [`src/DATABASE.md`](src/DATABASE.md#sorting-by-a-relation).
+
 ### A record by id
 
 `findByIdOrThrow` reads the row that must exist and throws the error you pass,
@@ -166,6 +184,37 @@ const order = await this.order.findByIdOrThrow(
 plus another condition is `findFirstOrThrow`.
 
 `deleteById` and `softDeleteById` return the deleted record.
+
+### Counts and sums
+
+`aggregate` counts, adds up, averages and finds the first and last per group, in
+one statement. It replaces reading the rows with `findMany` to count or sum them
+in memory, and one `count` per item of a list.
+
+```ts
+// how many conversations each organization has, the largest first
+const rows = await this.conversationRepository.aggregate({
+  by: ['organization_id'],
+  count: true,
+  max: ['last_message_at'],
+  sort: [{ field: 'count', direction: 'desc' }],
+  where: (fields, { inArray }) => inArray(fields.organization_id, organizationIds),
+})
+// [{ by: { organization_id: 'org_…' }, count: 42, max: { last_message_at: Date } }, …]
+
+// what was paid per day, on the calendar of the business, and per origin
+const days = await this.invoiceRepository.aggregate({
+  by: { day: { column: 'paid_at', unit: 'day' }, origin: 'origin' },
+  sum: ['total_cents'],
+  timeZone: 'America/Sao_Paulo',
+  where: { organization_id, status: 'paid' },
+})
+// [{ by: { day: '2026-01-31', origin: 'site' }, sum: { total_cents: 12900 } }, …]
+```
+
+It takes the `where`, `filter`, `search` and `reader` of `findPage`, so it counts
+the rows the list shows. A group with no row is not in the answer. See
+[`src/DATABASE.md`](src/DATABASE.md#aggregate).
 
 ### Ids
 
@@ -281,7 +330,7 @@ await this.invoice.updateMany({
 ```
 
 - **Where it applies:** `findFirst*`, `findMany`, `findById*`, `findManyByIds`,
-  `count`, `exists`, `countBy`, `findPage` (before the cursor: a page never
+  `count`, `exists`, `countBy`, `aggregate`, `findPage` (before the cursor: a page never
   ends on, nor counts, a row outside), the lock of `lock: 'update'`, every
   relation of `with` whose table declares readers (same reader; a `one`
   relation the reader cannot see comes back `null`, even on a `NOT NULL`

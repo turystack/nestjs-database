@@ -1069,21 +1069,46 @@ export type PageSearch<TTable extends Table> = {
 }
 
 /** Columns a page may sort by: anything with an order — not JSON, not arrays. */
-export type SortColumn<TTable extends Table> = {
-	[K in keyof TableColumns<TTable>]: ColumnConfig<
-		TableColumns<TTable>[K]
-	> extends {
+export type SortColumn<TTable extends Table> = OrderedKeys<TableColumns<TTable>>
+
+type OrderedKeys<TColumns> = {
+	[K in keyof TColumns]: ColumnConfig<TColumns[K]> extends {
 		columnType: 'PgJsonb'
 		data: string
 	}
 		? K
-		: ColumnConfig<TableColumns<TTable>[K]> extends {
+		: ColumnConfig<TColumns[K]> extends {
 					dataType: 'json' | 'array'
 				}
 			? never
 			: K
-}[keyof TableColumns<TTable>] &
+}[keyof TColumns] &
 	string
+
+declare const RELATED_COLUMN: unique symbol
+
+/** A column of a to-one relation, as a `relatedSort` callback returns it. */
+export type RelatedSortColumn = {
+	readonly [RELATED_COLUMN]: true
+}
+
+/**
+ * What a `relatedSort` callback picks from: the to-one relations of the table,
+ * each with its columns that have an order. A to-many relation is not there —
+ * a row has no single value in it.
+ */
+export type RelatedSortColumns<
+	TSchema extends TablesRelationalConfig,
+	TFields extends TableRelationalConfig,
+> = {
+	readonly [K in keyof TFields['relations'] as TFields['relations'][K] extends One
+		? K
+		: never]: {
+		readonly [C in OrderedKeys<
+			RelationTarget<TSchema, TFields['relations'][K]>['columns']
+		>]: RelatedSortColumn
+	}
+}
 
 /**
  * The scope of a page: a predicate, or column equalities.
@@ -1101,17 +1126,31 @@ export type FindPageOptions<
 	TWith,
 	TReaders = undefined,
 	TRelated = undefined,
+	TSortable = {},
+	TSortName extends string = never,
 > = {
 	where?: PageWhere<TTable, TRelated>
 	with?: TWith
 	filter?: PageFilter<TTable>
 	/** `Search` from query-dsl, its API fields mapped to columns. */
 	search?: PageSearch<TTable>
-	/** The primary key is appended as the final tie-breaker when absent. */
+	/**
+	 * By columns of the table, or by the names `relatedSort` declares. The
+	 * primary key is appended as the final tie-breaker when absent.
+	 */
 	sort?: readonly {
 		direction: 'asc' | 'desc'
-		field: SortColumn<TTable>
+		field: SortColumn<TTable> | NoInfer<TSortName>
 	}[]
+	/**
+	 * Names `sort` may use for a column of a to-one relation:
+	 * `{ organization_name: ({ organization }) => organization.name }`. A name
+	 * that is a column of the table too means the related one. A row whose
+	 * related row is missing, removed, or not the reader's to see sorts as NULL.
+	 */
+	relatedSort?: {
+		readonly [K in TSortName]: (related: TSortable) => RelatedSortColumn
+	}
 	pagination: CursorPagination | PagePagination
 	/** Zone `DateRange` filters resolve in. Defaults to `'UTC'`. */
 	timeZone?: string
@@ -1195,6 +1234,285 @@ export type CountByResult<TValue extends string> = {
 	total: number
 	by: Record<TValue, number>
 }
+
+// ---------------------------------------------------------------------------
+// aggregate
+// ---------------------------------------------------------------------------
+
+/** Columns `sum` and `avg` take: integers, `bigint`, floats and `numeric`. */
+export type NumericColumnKeys<TTable extends Table> = {
+	[K in keyof TableColumns<TTable>]: ColumnConfig<
+		TableColumns<TTable>[K]
+	> extends
+		| {
+				dataType: 'number' | 'bigint'
+		  }
+		| {
+				columnType: 'PgNumeric'
+		  }
+		? K
+		: never
+}[keyof TableColumns<TTable>] &
+	string
+
+/** Columns `min` and `max` take: the ordered ones, but a boolean or a `uuid`. */
+export type ExtremeColumn<TTable extends Table> = {
+	[K in SortColumn<TTable>]: ColumnConfig<TableColumns<TTable>[K]> extends {
+		columnType: 'PgBoolean' | 'PgUUID'
+	}
+		? never
+		: K
+}[SortColumn<TTable>]
+
+/** Columns with an instant, which falls in a day of some time zone. */
+type InstantColumn<TTable extends Table> = {
+	[K in keyof TableColumns<TTable>]: ColumnConfig<
+		TableColumns<TTable>[K]
+	> extends {
+		columnType: 'PgTimestamp' | 'PgTimestampString'
+	}
+		? K
+		: never
+}[keyof TableColumns<TTable>] &
+	string
+
+export type AggregateUnit = 'day' | 'week' | 'month' | 'year'
+
+/** The calendar period a timestamp falls in, in the call's `timeZone`. */
+export type AggregatePeriod<TTable extends Table> = {
+	column: InstantColumn<TTable>
+	/** A week starts on Monday. */
+	unit: AggregateUnit
+}
+
+/** The groups: a list of columns, or a name for each column or period. */
+export type AggregateBy<TTable extends Table> =
+	| readonly [
+			SortColumn<TTable>,
+			...SortColumn<TTable>[],
+	  ]
+	| {
+			readonly [name: string]: SortColumn<TTable> | AggregatePeriod<TTable>
+	  }
+
+/**
+ * Every row, or a count per name: `true` for every row, else those it matches.
+ * The names are inferred alone: inferring the object whole leaves its
+ * callbacks' parameters untyped.
+ */
+export type AggregateCount<
+	TTable extends Table,
+	TAll,
+	TNames extends string,
+	TRelated = undefined,
+> =
+	| TAll
+	| {
+			readonly [K in TNames]: true | PageWhere<TTable, TRelated>
+	  }
+
+/** What `count` asks for, for the types of the row and of `sort`. */
+type CountShape<TAll, TNames extends string> = [
+	TAll,
+] extends [
+	true,
+]
+	? true
+	: [
+				TNames,
+			] extends [
+				never,
+			]
+		? undefined
+		: Record<TNames, true>
+
+/** What one call reads: its groups and its measures. */
+type AggregateShape = {
+	avg?: unknown
+	by?: unknown
+	count?: unknown
+	max?: unknown
+	min?: unknown
+	sum?: unknown
+}
+
+type HasPeriod<TBy> = TBy extends readonly unknown[]
+	? false
+	: Extract<TBy[keyof TBy], object> extends never
+		? false
+		: true
+
+type NamesOf<TColumns> = TColumns extends readonly (infer TName extends
+	string)[]
+	? TName
+	: never
+
+type Prefixed<TKind extends string, TName> = `${TKind}.${TName & string}`
+
+/** The values a call reads, by the path they have in its rows. */
+export type AggregateSortField<TShape extends AggregateShape> =
+	| Prefixed<
+			'by',
+			TShape['by'] extends readonly unknown[]
+				? NamesOf<TShape['by']>
+				: keyof TShape['by']
+	  >
+	| (TShape['count'] extends true
+			? 'count'
+			: Prefixed<'count', keyof TShape['count']>)
+	| Prefixed<'sum', NamesOf<TShape['sum']>>
+	| Prefixed<'avg', NamesOf<TShape['avg']>>
+	| Prefixed<'min', NamesOf<TShape['min']>>
+	| Prefixed<'max', NamesOf<TShape['max']>>
+
+export type AggregateOptions<
+	TTable extends Table,
+	TSoftDelete,
+	TShape extends AggregateShape,
+	TAll,
+	TNames extends string,
+	TReaders = undefined,
+	TRelated = undefined,
+> = {
+	/** One row per distinct value of these; left out, one row over everything. */
+	by?: TShape['by']
+	count?: AggregateCount<TTable, TAll, TNames, TRelated>
+	/** Zero where there is nothing to add. */
+	sum?: TShape['sum']
+	avg?: TShape['avg']
+	min?: TShape['min']
+	max?: TShape['max']
+	where?: PageWhere<TTable, TRelated>
+	filter?: PageFilter<TTable>
+	search?: PageSearch<TTable>
+	/** By a value the call reads (`'sum.amount'`); ties go by the groups. */
+	sort?: readonly {
+		direction: 'asc' | 'desc'
+		field: AggregateSortField<TShape>
+	}[]
+	/** The first groups of the order. */
+	limit?: number
+	/** The `now` relative dates resolve from. Defaults to the current time. */
+	now?: Date
+} & (HasPeriod<TShape['by']> extends true
+	? {
+			/** Zone the periods of `by` and the `DateRange` filters are read in. */
+			timeZone: string
+		}
+	: {
+			/** Zone `DateRange` filters resolve in. Defaults to `'UTC'`. */
+			timeZone?: string
+		}) &
+	ReadOptions<TSoftDelete> &
+	ReaderOptions<TReaders>
+
+type ColumnValue<
+	TTable extends Table,
+	TName,
+> = TName extends keyof InferSelectModel<TTable>
+	? InferSelectModel<TTable>[TName]
+	: never
+
+/**
+ * A measure of no value is NULL: over no row at all — with no `by` there may
+ * be none — or over a column that is NULL in the whole group.
+ */
+type NullWhenEmpty<TTable extends Table, TName, TBy> = [
+	TBy,
+] extends [
+	undefined,
+]
+	? null
+	: null extends ColumnValue<TTable, TName>
+		? null
+		: never
+
+type AggregateGroup<TTable extends Table, TBy> = TBy extends readonly unknown[]
+	? {
+			[K in NamesOf<TBy>]: ColumnValue<TTable, K>
+		}
+	: {
+			-readonly [K in keyof TBy]: TBy[K] extends {
+				column: infer TColumn
+			}
+				? string | (null extends ColumnValue<TTable, TColumn> ? null : never)
+				: ColumnValue<TTable, TBy[K]>
+		}
+
+type WhenAsked<TAsked, TKind extends string, TValue> = [
+	TAsked,
+] extends [
+	undefined,
+]
+	? {}
+	: {
+			[K in TKind]: TValue
+		}
+
+/** One group: what it is under `by`, and each measure asked for by its name. */
+export type AggregateRow<
+	TTable extends Table,
+	TShape extends AggregateShape,
+> = Simplify<
+	WhenAsked<TShape['by'], 'by', AggregateGroup<TTable, TShape['by']>> &
+		WhenAsked<
+			TShape['count'],
+			'count',
+			TShape['count'] extends true
+				? number
+				: {
+						-readonly [K in keyof TShape['count']]: number
+					}
+		> &
+		WhenAsked<
+			TShape['sum'],
+			'sum',
+			{
+				[K in NamesOf<TShape['sum']>]: NonNullable<ColumnValue<TTable, K>>
+			}
+		> &
+		WhenAsked<
+			TShape['avg'],
+			'avg',
+			{
+				[K in NamesOf<TShape['avg']>]:
+					| number
+					| NullWhenEmpty<TTable, K, TShape['by']>
+			}
+		> &
+		WhenAsked<
+			TShape['min'],
+			'min',
+			{
+				[K in NamesOf<TShape['min']>]:
+					| ColumnValue<TTable, K>
+					| NullWhenEmpty<TTable, K, TShape['by']>
+			}
+		> &
+		WhenAsked<
+			TShape['max'],
+			'max',
+			{
+				[K in NamesOf<TShape['max']>]:
+					| ColumnValue<TTable, K>
+					| NullWhenEmpty<TTable, K, TShape['by']>
+			}
+		>
+>
+
+/** With no `by` there is always exactly one row. */
+export type AggregateResult<
+	TTable extends Table,
+	TShape extends AggregateShape,
+> = [
+	TShape['by'],
+] extends [
+	undefined,
+]
+	? [
+			AggregateRow<TTable, TShape>,
+		]
+	: AggregateRow<TTable, TShape>[]
 
 // ---------------------------------------------------------------------------
 // Open builders
@@ -1462,17 +1780,21 @@ export interface TableRepositoryBase<
 	 * `where` is the caller's scope, ANDed and never read from the query;
 	 * `filter`, `search`, `sort` and `pagination` are query-dsl's parsed values
 	 * keyed by column. Page mode counts with the same predicate; cursor mode
-	 * is keyset over the sort plus the primary key.
+	 * is keyset over the sort plus the primary key. `relatedSort` names the
+	 * columns of a to-one relation the sort may use too.
 	 */
 	findPage<
 		TWith extends WithConfig<TSchema, TFields, TTables> | undefined = undefined,
+		TSortName extends string = never,
 	>(
 		options: FindPageOptions<
 			TTable,
 			TSoftDelete,
 			TWith,
 			TReaders,
-			RelatedOf<TSchema, TFields, TTables>
+			RelatedOf<TSchema, TFields, TTables>,
+			RelatedSortColumns<TSchema, TFields>,
+			TSortName
 		>,
 	): Promise<
 		PaginatedResponse<
@@ -1507,8 +1829,59 @@ export interface TableRepositoryBase<
 	): Promise<CountByResult<CountByValue<TTable, TBy>>>
 
 	/**
+	 * Counts, sums, averages, minimums and maximums in one statement — what
+	 * replaces loading the rows to count or add them up.
+	 *
+	 * One row per group of `by`, or one over everything without it. Takes the
+	 * list's `where`, `filter`, `search` and `timeZone` as `findPage` does. A
+	 * group with no row is not there; NULL is a group of its own.
+	 */
+	aggregate<
+		const TBy extends AggregateBy<TTable> | undefined = undefined,
+		TCount extends true | undefined = undefined,
+		TCountName extends string = never,
+		const TSum extends
+			| readonly NumericColumnKeys<TTable>[]
+			| undefined = undefined,
+		const TAvg extends
+			| readonly NumericColumnKeys<TTable>[]
+			| undefined = undefined,
+		const TMin extends readonly ExtremeColumn<TTable>[] | undefined = undefined,
+		const TMax extends readonly ExtremeColumn<TTable>[] | undefined = undefined,
+	>(
+		options: AggregateOptions<
+			TTable,
+			TSoftDelete,
+			{
+				avg: TAvg
+				by: TBy
+				count: CountShape<TCount, TCountName>
+				max: TMax
+				min: TMin
+				sum: TSum
+			},
+			TCount,
+			TCountName,
+			TReaders,
+			RelatedOf<TSchema, TFields, TTables>
+		>,
+	): Promise<
+		AggregateResult<
+			TTable,
+			{
+				avg: TAvg
+				by: TBy
+				count: CountShape<TCount, TCountName>
+				max: TMax
+				min: TMin
+				sum: TSum
+			}
+		>
+	>
+
+	/**
 	 * Drizzle's select builder, already `from(<this table>)` and on the
-	 * transaction in flight — for joins, aggregates and `groupBy`.
+	 * transaction in flight — for joins, and what `aggregate` does not say.
 	 *
 	 * Open on purpose: it returns rows, not entities, and it does not add the
 	 * soft-delete filter, because a `.where()` written after it would replace

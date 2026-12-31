@@ -38,6 +38,78 @@ type Columns = Record<string, Column>
 export type SortTerm = {
 	direction: 'asc' | 'desc'
 	field: string
+	/**
+	 * The value of a term that is no column of the table but one of a relation,
+	 * read for the row whose columns it is handed. See `relatedTerms`.
+	 */
+	related?: (fields: Record<string, unknown>) => RelatedValue
+}
+
+/**
+ * A column of the one row a to-one relation finds, read by a subquery: what a
+ * page sorts by in the place of a column of its own. NULL when there is no
+ * such row, so it is never `notNull`, whatever the column says.
+ *
+ * It answers to what this file asks of a `Column`, and is not one: Drizzle's
+ * relational query renames every column it meets to the root table's alias,
+ * and leaves a `getSQL()` wrapper as it is.
+ */
+export class RelatedValue {
+	readonly columnType: string
+	readonly dataType: string
+	readonly notNull = false
+
+	constructor(
+		readonly column: Column,
+		/** The subquery that reads `value`, an expression over `column`. */
+		readonly read: (value: SQLWrapper) => SQL,
+	) {
+		this.columnType = column.columnType
+		this.dataType = column.dataType
+	}
+
+	getSQL(): SQL {
+		return this.read(this.column)
+	}
+
+	getSQLType(): string {
+		return this.column.getSQLType()
+	}
+
+	mapFromDriverValue(value: unknown): unknown {
+		return this.column.mapFromDriverValue(value)
+	}
+
+	mapToDriverValue(value: unknown): unknown {
+		return this.column.mapToDriverValue(value)
+	}
+
+	/** The subquery brings its own parentheses. */
+	shouldOmitSQLParens(): boolean {
+		return true
+	}
+}
+
+/** The columns a page's terms are read from: the table's, and the related ones. */
+export function sortColumns(
+	fields: Record<string, unknown>,
+	terms: readonly SortTerm[],
+): Columns {
+	const related = terms.flatMap((term) =>
+		term.related
+			? [
+					[
+						term.field,
+						{
+							value: term.related(fields),
+						},
+					],
+				]
+			: [],
+	)
+
+	// Over the fields, not a copy of them: an i18n field is resolved on access.
+	return Object.create(fields, Object.fromEntries(related))
 }
 
 /** What the date filters resolve against. */
@@ -592,7 +664,11 @@ export function carriesText(target: Column): boolean {
  * `infinity` has no `to_char` form and stays the cast, which is the same
  * word under every `DateStyle`.
  */
-export function cursorText(target: Column): SQL {
+export function cursorText(target: Column | RelatedValue): SQL {
+	if (target instanceof RelatedValue) {
+		return target.read(cursorText(target.column))
+	}
+
 	const isDate = target.columnType.startsWith('PgDate')
 	const pattern = isDate
 		? `'YYYY-MM-DD'`
@@ -710,13 +786,15 @@ function textOf(value: unknown, pattern: RegExp, kind: string): string {
  * — a 13th month in a well-formed timestamp — is the database's to refuse,
  * and {@link cursorRefusal} turns that refusal into the same answer.
  */
-function decodeValue(target: Column, value: unknown): unknown {
+function decodeValue(sorted: Column | RelatedValue, value: unknown): unknown {
 	if (value === null) {
-		if (target.notNull) {
+		if (sorted.notNull) {
 			throw new Error('null for a column that holds no NULL')
 		}
 		return null
 	}
+
+	const target = sorted instanceof RelatedValue ? sorted.column : sorted
 
 	const isTextCarried = carriesText(target)
 

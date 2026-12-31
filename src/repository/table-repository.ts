@@ -51,6 +51,11 @@ import {
 import { getCurrentTransaction } from '@/transaction.context.js'
 import { withoutUndefined } from '@/write-data.js'
 
+import {
+	type AggregateMeasures,
+	aggregateOrder,
+	aggregateSelection,
+} from './aggregate.js'
 import { enclosed } from './enclosed.js'
 import { entityTracker, trackLoaded } from './entity-tracking.js'
 import {
@@ -68,11 +73,14 @@ import {
 	orderBy,
 	type SortTerm,
 	searchCondition,
+	sortColumns,
 	sortTerms,
 } from './find-page.js'
+import { type RelatedSortMap, relatedTerms } from './related-sort.js'
 import {
 	keepingTables,
 	type RelatedSource,
+	type RelatedTarget,
 	repositoryOperators,
 	sealed,
 	WHERE_OPERATORS,
@@ -261,7 +269,7 @@ interface MutationChain {
 interface SelectChain extends Promise<Row[]> {
 	where: (condition: SQL) => SelectChain
 	limit: (n: number) => SelectChain
-	groupBy: (...columns: unknown[]) => Promise<Row[]>
+	groupBy: (...columns: unknown[]) => SelectChain
 	orderBy: (...columns: unknown[]) => SelectChain
 	for: (strength: 'update') => Promise<Row[]>
 }
@@ -605,6 +613,7 @@ export class TableRepository {
 			term: string
 		}
 		reader?: unknown
+		relatedSort?: RelatedSortMap
 		sort?: readonly SortTerm[]
 		timeZone?: string
 		where?: unknown
@@ -620,7 +629,7 @@ export class TableRepository {
 		const readerScope = this._readerScope(
 			'findPage',
 			options.reader,
-			options.with !== undefined,
+			options.with !== undefined || options.relatedSort !== undefined,
 		)
 		const pageScope = (fields: Record<string, unknown>, operators: unknown) =>
 			and(
@@ -628,13 +637,23 @@ export class TableRepository {
 				sealed(readerScope?.(this._localized(fields))),
 			)
 
-		options = this._localizedPage(options)
+		options = this._localizedPage({
+			...options,
+			sort: relatedTerms(options.sort, options.relatedSort, {
+				readerFilter: (name, target) =>
+					this._relatedReader(name, target, options.reader),
+				source: this._related,
+				table: this._tableName,
+				withDeleted: options.withDeleted,
+			}),
+		})
 		const { pagination } = options
 		const columns = getTableColumns(this._table)
 		const terms = sortTerms(options.sort, this._pkColumn)
+		const sorted = sortColumns(columns, terms)
 
 		for (const term of terms) {
-			const type = column(columns as never, term.field, 'sort').dataType
+			const type = column(sorted, term.field, 'sort').dataType
 
 			// A JSON or array value has no order a cursor could resume from.
 			if (type === 'json' || type === 'array') {
@@ -644,20 +663,27 @@ export class TableRepository {
 			}
 		}
 
-		// Sort columns the cursor carries as database text, read alongside the
-		// row so the boundary is the value the row holds — see `carriesText`.
-		const carried = terms.filter((term) =>
-			carriesText(columns[term.field] as never),
+		// Sort values read alongside the row: the ones the cursor carries as
+		// database text, so the boundary is the value the row holds — see
+		// `carriesText` — and the ones of a relation, which the row does not have.
+		const carried = terms.filter(
+			(term) => term.related || carriesText(sorted[term.field] as never),
 		)
-		const extras = (fields: Record<string, unknown>) =>
-			Object.fromEntries(
-				carried.map((term) => [
-					`${CURSOR_EXTRA}${term.field}`,
-					cursorText(fields[term.field] as never).as(
-						`${CURSOR_EXTRA}${term.field}`,
-					),
-				]),
+		const extras = (fields: Record<string, unknown>) => {
+			const values = sortColumns(fields, terms)
+
+			return Object.fromEntries(
+				carried.map((term) => {
+					const name = `${CURSOR_EXTRA}${term.field}`
+					const value = values[term.field] as Column
+
+					return [
+						name,
+						(carriesText(value) ? cursorText(value) : sql`${value}`).as(name),
+					]
+				}),
 			)
+		}
 		const context: DateContext = {
 			now: options.now ?? new Date(),
 			timeZone: options.timeZone ?? 'UTC',
@@ -682,7 +708,7 @@ export class TableRepository {
 				: {}),
 			limit,
 			orderBy: (fields: Record<string, unknown>) =>
-				orderBy(fields as never, terms, reverse),
+				orderBy(sortColumns(fields, terms), terms, reverse),
 			reader: options.reader,
 			where,
 			with: options.with,
@@ -736,18 +762,22 @@ export class TableRepository {
 					this._tableName,
 					terms,
 					pagination.cursor.value,
-					columns as never,
+					sorted,
 					this._pkColumn,
 				)
 			: undefined
-		const sortValue = (row: Row, field: string) => {
-			const isCarried = carried.some((term) => term.field === field)
-
-			if (isCarried) {
-				return row[`${CURSOR_EXTRA}${field}`]
+		const sortValue = (row: Row, term: SortTerm) => {
+			if (!carried.includes(term)) {
+				return row[term.field]
 			}
 
-			return row[field]
+			const value = row[`${CURSOR_EXTRA}${term.field}`]
+			const target = sorted[term.field] as Column
+
+			// An extra comes as the driver read it, a column's value as Drizzle did.
+			return value === null || carriesText(target)
+				? value
+				: target.mapFromDriverValue(value)
 		}
 
 		// A reference cursor names the boundary row by its key. Its sort values
@@ -766,10 +796,12 @@ export class TableRepository {
 			try {
 				found = await this._readRows({
 					columns: Object.fromEntries(
-						terms.map((term) => [
-							term.field,
-							true,
-						]),
+						terms
+							.filter((term) => !term.related)
+							.map((term) => [
+								term.field,
+								true,
+							]),
 					),
 					...(carried.length > 0
 						? {
@@ -796,7 +828,7 @@ export class TableRepository {
 				throw expiredCursor()
 			}
 
-			boundary = terms.map((term) => sortValue(row, term.field))
+			boundary = terms.map((term) => sortValue(row, term))
 		}
 
 		const inclusive = decoded?.inclusive ?? false
@@ -805,7 +837,7 @@ export class TableRepository {
 					and(
 						scope(fields, operators),
 						keysetCondition(
-							fields as never,
+							sortColumns(fields, terms),
 							terms,
 							boundary,
 							reverse,
@@ -847,7 +879,7 @@ export class TableRepository {
 							...Object.fromEntries(
 								carried.map((term) => [
 									term.field,
-									row[`${CURSOR_EXTRA}${term.field}`],
+									sortValue(row, term),
 								]),
 							),
 						},
@@ -1042,30 +1074,16 @@ export class TableRepository {
 		const columns = getTableColumns(this._table)
 		const target = column(columns as never, options.by, 'countBy')
 		const values = this._countByValues(options.by, target)
-		const context: DateContext = {
-			now: options.now ?? new Date(),
-			timeZone: options.timeZone ?? 'UTC',
-		}
 		// Every tab keeps its number while one of them is selected: the filter
 		// on the counted column is the one filter a count by it ignores.
 		const { [options.by]: _ignored, ...filter } = options.filter ?? {}
-		const search = options.search && {
-			...options.search,
-			fields: [
-				...options.search.fields,
-			],
-		}
-		const condition = and(
-			this._scope(
-				options.where,
-				columns,
-				this._operators(this._tableName, columns),
-			),
-			readerScope?.(this._localized(columns)),
-			filterCondition(columns as never, filter, context),
-			searchCondition(columns as never, search),
+		const live = this._listCondition(
+			{
+				...options,
+				filter,
+			},
+			readerScope,
 		)
-		const live = this._live(condition, options.withDeleted)
 		const query = this._database()
 			.select({
 				count: countRows(),
@@ -1099,6 +1117,70 @@ export class TableRepository {
 			by,
 			total,
 		}
+	}
+
+	/**
+	 * Counts, sums, averages and extremes per group, under `findPage`'s
+	 * predicate — one `GROUP BY` statement; with no `by`, one row over every
+	 * row that matches.
+	 */
+	async aggregate(
+		options: AggregateMeasures & {
+			filter?: Record<string, unknown>
+			limit?: number
+			now?: Date
+			reader?: unknown
+			search?: {
+				fields: readonly string[]
+				mode: 'contains' | 'exact' | 'starts_with'
+				term: string
+			}
+			sort?: readonly {
+				direction: 'asc' | 'desc'
+				field: string
+			}[]
+			timeZone?: string
+			where?: unknown
+			withDeleted?: boolean
+		},
+	): Promise<Row[]> {
+		const readerScope = this._readerScope('aggregate', options.reader)
+		const columns = getTableColumns(this._table)
+		const operators = this._operators(this._tableName, columns)
+		const { fields, groups, positions } = aggregateSelection(
+			this._localized(columns),
+			options,
+			{
+				condition: (where) => this._scope(where, columns, operators),
+				timeZone: options.timeZone,
+			},
+		)
+		const { filter, search } = this._localizedPage({
+			filter: options.filter,
+			search: options.search,
+		})
+		const live = this._listCondition(
+			{
+				...options,
+				filter,
+				search,
+			},
+			readerScope,
+		)
+		const query = this._database().select(fields).from(this._table)
+
+		if (live) {
+			query.where(live)
+		}
+
+		// With no group there is one row, and nothing to order or cut.
+		if (groups.length === 0) {
+			return query
+		}
+
+		query.groupBy(...groups).orderBy(...aggregateOrder(positions, options.sort))
+
+		return options.limit === undefined ? query : query.limit(options.limit)
 	}
 
 	// -----------------------------------------------------------------------
@@ -2974,6 +3056,33 @@ export class TableRepository {
 		return result
 	}
 
+	/** The reader's filter on a relation a page sorts by, if it declares any. */
+	private _relatedReader(
+		name: string,
+		relation: RelatedTarget,
+		reader: unknown,
+	): ((fields: Record<string, unknown>) => SQL | undefined) | undefined {
+		const readers = this._readersOf(
+			relation,
+			this._registrations[relation.target],
+		)?.filters as Readonly<Record<string, ReaderFilterFn>> | undefined
+
+		return (
+			readers &&
+			this._relationReaderFilter(
+				this._tableName,
+				name,
+				{
+					...relation,
+					i18n: i18nMetaOf(relation.table),
+				},
+				readers,
+				reader,
+				'relatedSort by ',
+			)
+		)
+	}
+
 	/**
 	 * The filter a related table declares for the call's reader, bound and
 	 * with its i18n fields in the reader's locale. Refused, never skipped: a
@@ -2988,8 +3097,9 @@ export class TableRepository {
 		},
 		filters: Readonly<Record<string, ReaderFilterFn>>,
 		reader: unknown,
+		path = 'with.',
 	): (fields: Record<string, unknown>) => SQL | undefined {
-		const subject = `with.${name} on "${table}" reaches "${relation.target}", which declares readers`
+		const subject = `${path}${name} on "${table}" reaches "${relation.target}", which declares readers`
 
 		if (reader === undefined) {
 			throw new Error(
@@ -2997,7 +3107,7 @@ export class TableRepository {
 			)
 		}
 
-		refuseMalformedReader(`with.${name}`, relation.target, reader)
+		refuseMalformedReader(`${path}${name}`, relation.target, reader)
 
 		const filter = Object.hasOwn(filters, reader.kind)
 			? filters[reader.kind]
@@ -3213,6 +3323,52 @@ export class TableRepository {
 		return [
 			...enumValues,
 		]
+	}
+
+	/**
+	 * What `countBy` and `aggregate` read of the table: a page's scope, filter
+	 * and search — already naming the reader's locale — with the call's
+	 * reader, the soft delete and the test mark.
+	 */
+	private _listCondition(
+		options: {
+			filter?: Record<string, unknown>
+			now?: Date
+			search?: {
+				fields: readonly string[]
+				mode: 'contains' | 'exact' | 'starts_with'
+				term: string
+			}
+			timeZone?: string
+			where?: unknown
+			withDeleted?: boolean
+		},
+		readerScope: ReaderScope | undefined,
+	): SQL | undefined {
+		const columns = getTableColumns(this._table)
+		const search = options.search && {
+			...options.search,
+			fields: [
+				...options.search.fields,
+			],
+		}
+
+		return this._live(
+			and(
+				this._scope(
+					options.where,
+					columns,
+					this._operators(this._tableName, columns),
+				),
+				readerScope?.(this._localized(columns)),
+				filterCondition(columns as never, options.filter, {
+					now: options.now ?? new Date(),
+					timeZone: options.timeZone ?? 'UTC',
+				}),
+				searchCondition(columns as never, search),
+			),
+			options.withDeleted,
+		)
 	}
 
 	private async _countWhere(

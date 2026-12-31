@@ -241,8 +241,9 @@ Every read and every write by `where` also takes `reader` — required on a tabl
 | `updateMany({ where, data, returning? })` | `where` required — a callback or a raw `SQL` |
 | `upsert({ data, target, set?, targetWhere?, where?, returning?, with? })` | `INSERT … ON CONFLICT DO UPDATE`; `set` defaults to `data` minus the key and target; `targetWhere` names a partial unique index |
 | `upsertMany({ data[], target, set?, targetWhere?, where?, returning? })` | `upsert` for many rows, in one statement — see below |
-| `findPage({ where?, with?, filter?, search?, sort?, pagination, timeZone?, now? })` | query-dsl in, query-dsl `PaginatedResponse` out — see below |
+| `findPage({ where?, with?, filter?, search?, sort?, relatedSort?, pagination, timeZone?, now? })` | query-dsl in, query-dsl `PaginatedResponse` out — see below |
 | `countBy({ by, where?, filter?, search?, timeZone?, now? })` | A list's slice counts in one `GROUP BY` → `{ total, by }`, every value a key — see below |
+| `aggregate({ by?, count?, sum?, avg?, min?, max?, sort?, limit?, where?, filter?, search?, timeZone?, now? })` | Counts, sums, averages and extremes per group, in one statement — see [below](#aggregate) |
 | `deleteById(id)` / `deleteMany({ where })` / `deleteManyByIds(ids)` | Tables **without** soft delete only |
 | `softDeleteById(id)` / `softDeleteMany({ where })` / `restoreById(id)` | Tables **with** soft delete only |
 | `purgeById(id)` / `purgeMany({ where })` | Physical removal on a soft-delete table; returns the count |
@@ -360,7 +361,7 @@ On a table registered with `softDelete`, every read adds `deleted_at IS NULL`; `
 
 ### A rule over another table
 
-Every `where` callback — the reads, `count`, `exists`, `countBy`, `findPage`, the writes by `where`, the `where` of an upsert and of a `many` relation in `with`, and the filters of [readers](#readers) — receives Drizzle's operators plus `related`, `never` and `addMinutes`.
+Every `where` callback — the reads, `count`, `exists`, `countBy`, `aggregate`, `findPage`, the writes by `where`, the `where` of an upsert and of a `many` relation in `with`, and the filters of [readers](#readers) — receives Drizzle's operators plus `related`, `never` and `addMinutes`.
 
 `related` decides whether a row comes in by the rows of a table it has a relation to:
 
@@ -434,7 +435,7 @@ return this.order.findPage({
 - `search` finds its term in any of the text columns, ignoring case and accents, always: `joao` finds `João` and `João` finds `joao`. Everything in the term is literal, `%`, `_` and `\` included. See [Search](#search).
 - A list whose searched columns live in **another table** builds the same condition with `searchCondition(columns, search)` (`/postgresql`), inside an `exists` or a joined `query()`; `matchesTerm(value, term, mode)` is its rule for one value.
 - `search.matchingValues` (`{ key: ['owner'] }`) ORs `column IN (values)` beside the term: the values the caller already resolved the term to — a shipped record's key whose words only the client holds, said in the reader's language. An empty list adds nothing; an unknown column throws like any other.
-- `sort` takes columns with an order (not JSON, not arrays) and gets the primary key appended as the last tie-breaker; no sort means the key ascending (a `schema.id` key: creation order, see [Ids](#ids)). NULLs sort last.
+- `sort` takes columns with an order (not JSON, not arrays) and gets the primary key appended as the last tie-breaker; no sort means the key ascending (a `schema.id` key: creation order, see [Ids](#ids)). NULLs sort last. A column of another table goes through `relatedSort`, [below](#sorting-by-a-relation).
 - **page**: `limit`/`offset` plus a `count(*)` of the same predicate → `{ limit, page, total_items, total_pages, mode: 'page' }`.
 - **cursor**: keyset over the sort plus the key, one row past the page for `has_more`; `previous` walks back. Meta `{ limit, has_more, next_cursor?, previous_cursor?, mode: 'cursor' }`; `has_more` means a next page exists. The cursor is base64url JSON `{ version: 1, table, signature: "field:dir,…", values: [values] }` of the boundary row's sort values. A `date` or `timestamp`, in either mode, travels as `to_char` text: ISO, microseconds kept, a `timestamptz` in UTC, the same under any session `DateStyle` or `TimeZone`. On the way back it is checked against the table, the sort and each column's type (an id of the column's prefix, uuid, integer range, numeric, enum, date, timestamp — an id key is `text` and travels as a string); a value that still reaches the database and is refused (SQLSTATE class 22) is the same `BadRequestError` with code `database.invalid_cursor`; a cursor issued for another sort is `database.cursor_sort_mismatch`. Not signed: forging one only moves the boundary inside the same scope and filters.
 - **a cursor never exceeds query-dsl's `maxCursorLength`** (4096, imported from `@turystack/query-dsl`), so every cursor `findPage` issues passes `CursorPaginationSchema`. A text sort value has no length bound: when the value cursor — with room for a later `inclusive: 1` — would pass the cap, it becomes a reference cursor `{ version: 1, table, signature, reference: key }` that names the boundary row by its primary key alone. On the way back the row's sort values are read by that key under the same `where` scope and soft-delete rule as the page (`withDeleted` included; `filter` and `search` are not applied, as a value cursor ignores them too), then the read continues exactly like a value cursor. A reference follows its row: if the row's sort value changed, the walk resumes from where the row is now. That is the trade-off for a bounded cursor: edited between pages, a row moved back serves the rows between again, and one moved forward skips them. A value cursor keeps the old values and does neither.
@@ -442,9 +443,34 @@ return this.order.findPage({
 - **an empty cursor page** — the rows past its boundary were removed since — hands back the other way a cursor marked `inclusive: 1`, which includes its boundary row, so turning around returns exactly the page the caller came from, and says that page is the end on that side.
 - Every column a call names — scope, filter, search or sort — is checked before any statement starts; an unknown one throws `[TableRepository] <purpose> names "x", which is not a column of this table`.
 
+#### Sorting by a relation
+
+`relatedSort` declares the names `sort` may use for a column of a **to-one** relation of the table:
+
+```ts
+return this.invoiceRepository.findPage({
+  where: { status: 'open' },
+  with: { organization: true },
+  relatedSort: {
+    organization_name: ({ organization }) => organization.name,
+  },
+  sort: query.sort, // 'organization_name', or any column of the invoice
+  pagination: query.pagination,
+})
+```
+
+- The value is read by a subquery over the relation's join, in the page's own statement: no row is multiplied or lost, `total_items` is the same, and the relation does not have to be in `with`.
+- The callback picks from the declared relations. A to-many relation, a JSON or array column, a string, or a name in `sort` that `relatedSort` does not declare does not compile, and is refused before any statement. One level: the relation of a relation is not offered.
+- A name that is also a column of the table means the related one. Declaring names costs nothing until `sort` uses one.
+- **No value is NULL, and NULLs sort last**: a null key, no related row, or a related row the call may not see. That is a removed one (unless the call has `withDeleted`), a test one outside a test, and one hidden from the call's reader. The row being listed stays. Unlike `with`, which still reads the removed row a `one` points at.
+- **Readers**: a related table that declares them needs the call's `reader`, of a kind it declares, as in `with`. A table without readers takes the `reader` for its `relatedSort` alone.
+- **Cursor**: the related value travels in it like any other sort value, and the signature names it (`organization.name:asc`). NULLs and ties resume by the primary key. An i18n field sorts in the reader's locale. Changing the related row between two pages moves the rows it sorts, as changing a column of their own would.
+- **A `one` declared from the other side** (the key is in the related table) may find several rows when nothing makes it unique; the first by primary key counts.
+- **Cost**: one index lookup per row the `where` leaves, and up to four from the second cursor page on, since no index serves an order that lives in another table (200 000 rows on a local Postgres 17: 0.2 s, and 0.5 s from a cursor). Narrow the list with its scope, and index the foreign key when it is on the other side.
+
 ### Search
 
-One rule for every free-text search, `findPage`, `countBy`, `searchCondition` and `matchesTerm` alike: case and accents never count, in the term or in the row, and there is no option to turn that off.
+One rule for every free-text search, `findPage`, `countBy`, `aggregate`, `searchCondition` and `matchesTerm` alike: case and accents never count, in the term or in the row, and there is no option to turn that off.
 
 ```ts
 import { matchesTerm } from '@turystack/nestjs-database/postgresql'
@@ -487,6 +513,41 @@ const counts = await this.order.countBy({
 - One `SELECT <by>, count(*) … GROUP BY <by>`; `total` is the sum of its groups, so the numbers never disagree with each other.
 - PostgreSQL only. A DynamoDB repository has no `countBy`: a count there walks the partition, and a list on DynamoDB is cursor-only with no total either.
 
+### aggregate
+
+Counts, sums, averages, minimums and maximums per group, in one statement. It replaces loading rows with `findMany` to count or add them up in memory, and one `count` per item of a list:
+
+```ts
+// conversations per organization, how many wait for an answer, and the last one
+const rows = await this.conversation.aggregate({
+  by: ['organization_id'],
+  count: { total: true, unanswered: (fields, { isNull }) => isNull(fields.answered_at) },
+  max: ['started_at'],
+  where: (fields, { inArray }) => inArray(fields.organization_id, organizationIds),
+})
+// [{ by: { organization_id: 'org_…' }, count: { total: 42, unanswered: 3 }, max: { started_at: Date } }, …]
+
+// paid per day of the business and per origin
+const days = await this.invoice.aggregate({
+  by: { day: { column: 'paid_at', unit: 'day' }, origin: 'origin' },
+  sum: ['total_cents'],
+  timeZone: 'America/Sao_Paulo',
+  where: { organization_id, status: 'paid' },
+})
+// [{ by: { day: '2026-01-31', origin: 'site' }, sum: { total_cents: 12900 } }, …]
+```
+
+- Takes `findPage`'s `where`, `filter`, `search`, `timeZone`, `now`, `reader` and `withDeleted`, read the same way: same scope, soft delete, readers and test rows as the list.
+- **`by`** is a list of columns, or an object that names each one and may place a timestamp in a calendar period. Any column but JSON and arrays. NULL is a group of its own. Left out, the answer is exactly one row — `const [total] = await …` —, there even when nothing matches.
+- **A group with no row is not in the answer**: an id with no conversation, a day with no payment. Fill it in where the ids or the days are listed. For the tabs of an enum, `countBy` keys every value.
+- **A period** (`day`, `week` from Monday, `month`, `year`) comes back as its first day, text `YYYY-MM-DD`, on the calendar of the call's `timeZone` — required then, at the type and at run time, and the same one the `DateRange` filters use. A timestamp without a zone is read as UTC.
+- **`count`** is `true`, or an object of names: `true` counts every row of the group, a condition — as in `where`, `related` included — the ones it matches. One with no condition is refused.
+- **`sum`** answers in the column's own type: a `numeric` as exact text, a `bigint` in mode `bigint` as a bigint, the others as a number — refused, never rounded, when an integer total does not fit one. Nothing to add is zero.
+- **`avg`** is a number. **`min`** and **`max`** come as the column reads: a timestamp is a `Date`. The three are `null` over no value. `min`/`max` take no boolean, `uuid`, JSON or array.
+- **`sort`** takes any value the call reads (`'count'`, `'count.unanswered'`, `'sum.total_cents'`, `'by.day'`), NULLs last, and ties go by the groups; without it, the groups in order. **`limit`** keeps the first groups.
+- An unknown column, or a type a measure does not take, does not compile and throws before any statement.
+- PostgreSQL only, over the columns of the repository's own table.
+
 ### Clearing tables
 
 `deletionOrder(tables)` from `/postgresql` returns the table names children first, read from the foreign keys — the order a test cleanup or a retention job empties them in.
@@ -514,7 +575,7 @@ Whether an operation is a test comes from `@turystack/nestjs-context`: `ContextM
 | Inside a test | both — a test uses the real catalog | `is_test = true` only |
 
 - **By id included.** `findById` of a test row is `undefined`, its `updateById` is a `RecordNotFoundError`, and an upsert that conflicts with it fails with `RecordNotCreatedError`. No option opts out, `withDeleted` included.
-- **Every read**: `findPage` and its total, `count`, `countBy`, `exists`, `lock`, the rows of a `many` relation in `with`, `related`, and the translation queue. A `one` relation reads the row it points at, as with soft delete.
+- **Every read**: `findPage`, its total and the relation it sorts by, `count`, `countBy`, `aggregate`, `exists`, `lock`, the rows of a `many` relation in `with`, `related`, and the translation queue. A `one` relation reads the row it points at, as with soft delete.
 - **`query()`** carries the rule for its root and for every table it joins, whatever is chained after; a side an outer join leaves empty stays. A subquery written by hand is the caller's. **`raw` and `DatabaseService.raw` do not**: SQL written by hand names the column itself — ``and ${fields.is_test} = false``.
 - **DynamoDB** filters queries — a `query()` page may come short, or empty with `has_more`, where test items were left out; `findPage` reads on until it is full — and conditions every write; `deleteManyByKeys` reads the items first, since a batch takes no condition.
 - **No reader, no test.** Without `ContextModule`, every operation is a real one.
@@ -658,8 +719,8 @@ Where the filter applies — ANDed with the call's own `where`, as a callback or
 
 | Calls | |
 |---|---|
-| `findFirst`, `findFirstOrThrow`, `findMany`, `findById`, `findByIdOrThrow`, `findManyByIds`, `count`, `exists`, `countBy` | the read |
-| `findPage` | the page, its count and the cursor's boundary: the filter is in the `where` before the keyset, so a page never ends on, nor counts, a row outside |
+| `findFirst`, `findFirstOrThrow`, `findMany`, `findById`, `findByIdOrThrow`, `findManyByIds`, `count`, `exists`, `countBy`, `aggregate` | the read |
+| `findPage` | the page, its count and the cursor's boundary: the filter is in the `where` before the keyset, so a page never ends on, nor counts, a row outside. A table reached by `relatedSort` is read by its own filter: a row the reader cannot see sorts as NULL |
 | `lock: 'update'` | the lock statement: only the rows the reader sees are locked |
 | `with` | every relation whose table declares readers, by that table's filter for the **same** reader, at any depth: a `many` relation in its `where`; a `one` relation — which takes no `where` in Drizzle's relational query — by a sealed extra the same statement computes, its visibility, after which a row the reader cannot see comes back **`null`**, even on a `NOT NULL` key (the type says `\| null`) |
 | `updateMany`, `deleteMany`, `softDeleteMany`, `purgeMany` | the write; a `where` that evaluates to nothing is still refused — the reader narrows a write, it never stands in for its predicate |

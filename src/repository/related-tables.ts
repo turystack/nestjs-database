@@ -280,7 +280,7 @@ function counter(): () => number {
 }
 
 /** {@link sealed}, as an `SQL` that renders with no parentheses of its own. */
-function opaque(condition: SQL): SQL {
+export function opaque(condition: SQL): SQL {
 	return sql`${{
 		getSQL: () => condition,
 		shouldOmitSQLParens: () => true,
@@ -298,26 +298,16 @@ function relatedRows(
 	callback: RelatedCallback | undefined,
 	withDeleted: boolean | undefined,
 ): SQL {
-	const join = joinOf(source, table, name, relation)
 	const alias = `__related_${next()}`
-	const fields = Object.fromEntries(
-		Object.entries(getTableColumns(relatedTable)).map(([key, column]) => [
-			key,
-			aliasedTableColumn(column, alias),
-		]),
-	)
+	const join = relationJoin(source, table, name, relation, outer, alias)
+	const fields = aliasedFields(relatedTable, alias)
 	const softDelete = withDeleted ? undefined : source.softDelete(target)
 	const condition = callback?.(
 		localizeFields(fields, i18nMetaOf(relatedTable), queryLocale, target),
 		repositoryOperators(source, target, fields, WHERE_OPERATORS, next),
 	)
 	const where = and(
-		...join.references.map((reference, index) =>
-			eq(
-				aliasedTableColumn(reference, alias),
-				fieldOf(outer, relation.sourceTable, join.fields[index] as Column),
-			),
-		),
+		join.condition,
 		softDelete ? isNull(fields[softDelete] as Column) : undefined,
 		markCondition(fields, 'read'),
 		// Parenthesised: a raw `a or b` would otherwise undo the join.
@@ -326,6 +316,47 @@ function relatedRows(
 
 	// Drizzle renders an aliased table as its alias alone, so the `as` is ours.
 	return sql`(select 1 from ${relatedTable} as ${sql.identifier(alias)} where ${where})`
+}
+
+/** The columns of a table under an alias. */
+export function aliasedFields(table: Table, alias: string): Fields {
+	return Object.fromEntries(
+		Object.entries(getTableColumns(table)).map(([key, column]) => [
+			key,
+			aliasedTableColumn(column, alias),
+		]),
+	)
+}
+
+/**
+ * The join of a relation: the related table under `alias`, with `outer` — the
+ * row of the relation's own table, its columns as the statement names them.
+ */
+export function relationJoin(
+	source: RelatedSource,
+	table: string,
+	name: string,
+	relation: Relation,
+	outer: Fields,
+	alias: string,
+): {
+	condition: SQL | undefined
+	/** The related table's side of it. */
+	references: readonly Column[]
+} {
+	const join = joinOf(source, table, name, relation)
+
+	return {
+		condition: and(
+			...join.references.map((reference, index) =>
+				eq(
+					aliasedTableColumn(reference, alias),
+					fieldOf(outer, relation.sourceTable, join.fields[index] as Column),
+				),
+			),
+		),
+		references: join.references,
+	}
 }
 
 /** The columns a relation joins by, as Drizzle reads them for a `with`. */

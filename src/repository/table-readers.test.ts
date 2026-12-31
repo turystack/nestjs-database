@@ -576,6 +576,13 @@ describe('a table that declares readers', () => {
 					}),
 			],
 			[
+				'aggregate',
+				(repository) =>
+					repository.aggregate({
+						count: true,
+					}),
+			],
+			[
 				'updateMany',
 				(repository) =>
 					repository.updateMany({

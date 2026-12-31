@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { TrackedEntity } from '@turystack/entity'
+import { generateId } from '@turystack/fields/id'
 import { PublisherService } from '@turystack/nestjs-events/publisher'
 import { type Column, type SQL, sql } from 'drizzle-orm'
 import {
@@ -453,8 +454,15 @@ async function placePartner(
 	organization_id: string,
 	status = 'published',
 	members = 1,
+	/** When its id says it was made: ids of one millisecond have no set order. */
+	made_at?: number,
 ): Promise<string> {
 	const placed = (await seed(partner, {
+		...(made_at !== undefined && {
+			partner_id: generateId('ptn', {
+				now: made_at,
+			}),
+		}),
 		name,
 		organization_id,
 		status,
@@ -469,6 +477,8 @@ async function placePartner(
 
 	return placed.partner_id as string
 }
+
+const MADE_AT = Date.parse('2026-01-01T00:00:00.000Z')
 
 const names = (rows: unknown) =>
 	(rows as Row[]).map((row) => row.name as string).sort()
@@ -689,11 +699,51 @@ describe('readers against a real Postgres', () => {
 		])
 	})
 
+	it('neither skips nor repeats rows whose ids were made in one millisecond', async () => {
+		const placed: string[] = []
+
+		for (let index = 0; index < 7; index += 1) {
+			placed.push(
+				await placePartner(`a${index}`, 'org_a', 'published', 0, MADE_AT),
+			)
+		}
+
+		const walked: string[] = []
+		let cursor: string | undefined
+
+		do {
+			const page = (await partner.findPage({
+				pagination: {
+					limit: 2,
+					mode: 'cursor',
+					...(cursor && {
+						cursor: {
+							direction: 'next',
+							value: cursor,
+						},
+					}),
+				},
+				reader: ORG_A,
+			})) as {
+				data: Row[]
+				meta: {
+					next_cursor?: string
+				}
+			}
+
+			walked.push(...page.data.map((row) => row.partner_id as string))
+			cursor = page.meta.next_cursor
+		} while (cursor)
+
+		// The order of the ids themselves, not the one they were inserted in.
+		expect(walked).toEqual(placed.sort())
+	})
+
 	it('pages by cursor over the rows the reader sees only, the edge never on a row outside', async () => {
 		// org_a's rows first in key order, then org_b's: were the filter applied
 		// after the cursor, the row one past org_a's last page would be org_b's
 		// and the walk would report one more page that does not exist.
-		for (const name of [
+		for (const [index, name] of [
 			'a1',
 			'a2',
 			'a3',
@@ -702,8 +752,14 @@ describe('readers against a real Postgres', () => {
 			'b1',
 			'b2',
 			'b3',
-		]) {
-			await placePartner(name, name.startsWith('a') ? 'org_a' : 'org_b')
+		].entries()) {
+			await placePartner(
+				name,
+				name.startsWith('a') ? 'org_a' : 'org_b',
+				'published',
+				1,
+				MADE_AT + index,
+			)
 		}
 
 		const seen: string[] = []
