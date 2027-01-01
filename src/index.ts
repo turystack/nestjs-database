@@ -166,5 +166,5 @@ export {
 // Named by the declaration of a relations constant whose `where` is a callback.
 export type { RepositoryOperatorsOf } from '@/repository/table-repository.types.js'
 export { violatesUnique } from '@/repository/unique-violation.js'
-export { APPLIED_SEED_TABLE, seedTables } from '@/seed/seed.schema.js'
+export { seedTables } from '@/seed/seed.schema.js'
 export { SeedService } from '@/seed/seed.service.js'

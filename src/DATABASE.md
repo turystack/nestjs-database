@@ -926,7 +926,7 @@ the other's types and never installs the peer behind it.
 | `generateId(prefix)` / `isId(value, prefix?)` / `idPrefixOf(value)` / `idTimestamp(id)` / `PrefixedId<'inv'>` | The id format of `@turystack/fields/id`, re-exported — `generateId` for fixtures, mocks and tests; the repository makes a row's key. See [Ids](#ids) |
 | `RESERVED_ID_PREFIXES` | The prefixes a library's own table owns, with that table and library |
 | `I18nService` | Translation sources, `applyTranslations`, `requestTranslations` — see [i18n](#i18n--content-in-every-locale) |
-| `SeedService` / `seedTables(schema)` / `APPLIED_SEED_TABLE` | Runs a seed only when its content changed, and the table that records it — see [Seeds that apply once](#seeds-that-apply-once) |
+| `SeedService` / `seedTables(schema)` | Runs a seed only when its content changed, and the table that records it — see [Seeds that apply once](#seeds-that-apply-once) |
 | `runInLocale(locale, work)` / `currentLocale()` / `registerLocaleReader(reader)` / `normalizeLocale(tag)` | The operation's locale — the request context pushes its reader in |
 | `readReference(work)` | Reads i18n fields as their reference text — edit forms |
 | `contentLocales(value)` / `ContentLocale` | Per-field `{ locale, source_locale, translated }` of a read row or entity |
