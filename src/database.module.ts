@@ -46,6 +46,7 @@ import type {
 } from '@/drizzle/schema-builder.types.drizzle.js'
 import { createI18nRuntime, type I18nRuntime } from '@/i18n/i18n.runtime.js'
 import { I18nService } from '@/i18n/i18n.service.js'
+import { SeedService } from '@/seed/seed.service.js'
 
 /**
  * The engine registry.
@@ -175,6 +176,7 @@ export class DatabaseModule {
 						DATABASE_SERVICE,
 						DATABASE_ADAPTER,
 						I18nService,
+						SeedService,
 						...requestedRepositories().map(getRepositoryToken),
 					],
 				},
@@ -426,6 +428,17 @@ export class DatabaseModule {
 						engine.tables,
 						registrations,
 						i18n,
+					),
+			},
+			{
+				inject: [
+					DATABASE_ENGINE,
+				],
+				provide: SeedService,
+				useFactory: (engine: ConnectedEngine) =>
+					new SeedService(
+						() => getCurrentTransaction() ?? engine.client,
+						engine.tables,
 					),
 			},
 			{

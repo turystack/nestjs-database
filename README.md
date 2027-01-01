@@ -402,6 +402,20 @@ negligible but not impossible: `advisoryLock` would serialize more than
 needed, `tryAdvisoryLock` would answer a false "held". See
 [`src/DATABASE.md`](src/DATABASE.md#advisory-lock).
 
+### Seeds
+
+A seed runs on every release. `SeedService.applyOnce` runs it only when its
+content changed, so what people edited since stays:
+
+```ts
+await this.seedService.applyOnce('platform_plan:provider', plan, () =>
+  this.writePlan(plan),
+)
+```
+
+It needs the `applied_seed` table: spread `seedTables(schema)` into the schema.
+See [`src/DATABASE.md`](src/DATABASE.md#seeds-that-apply-once).
+
 ### Migrations
 
 The package ships one command, `turystack-database`, with one migration per

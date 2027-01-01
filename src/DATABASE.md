@@ -868,6 +868,32 @@ Infrastructure, like `DatabaseService` — the translation handler, backfill job
 | `requestTranslations(table, { batch? })` | Re-publishes a request for every live row still missing a locale — after adding a locale, converting a column, or re-driving a DLQ |
 | `writeCuratedTexts(table, rowId, { name: { sourceLocale, texts } })` | Writes texts a person wrote in **every** locale — the platform content a seed ships — so none of it waits on the translator: `{ "$ref": texts[sourceLocale], <locale>: text, … }`, the source locale set. Every kept locale is required and none other; the reference is one of them. The reference itself goes through the repository first: a row holding another reference is left alone. Writes only when the row differs, then bumps `i18n_revision` (a translation in flight for the old texts is discarded). Not an edit; reaches a soft-deleted row. Returns whether the row changed |
 
+## Seeds that apply once
+
+A seed runs on every release. One that rewrites its rows each time undoes what people changed since; `SeedService.applyOnce` runs it only when **its content** changed.
+
+Spread the table into the schema and generate the migration:
+
+```ts
+export const databaseSchema = defineDatabaseSchema((schema) => ({
+  ...seedTables(schema), // applied_seed
+}))
+```
+
+Then wrap the writing in the seed:
+
+```ts
+for (const plan of PLAN_SEEDS) {
+  await this.seedService.applyOnce(`platform_plan:${plan.code}`, plan, () => this.writePlan(plan))
+}
+```
+
+- **Same content**: nothing runs, and what people edited stays. **New or changed content**: `apply` runs once, and the code wins.
+- The content is plain data, exactly what `apply` writes. A field people own after the first write stays out of it. The order of an object's keys does not count; the order of a list does.
+- The key is stable, in English, lowercase `snake_case` parts joined by `:` — never the row's name, which people edit. Another shape is refused.
+- The record and the work are one transaction: a failed `apply` records nothing and the next run tries again. Two processes at once: one applies, the other waits and skips.
+- It returns whether `apply` ran. PostgreSQL only; a schema without `applied_seed` is refused with what to add. Seeds only, never a use-case.
+
 ## `DatabaseService` is infrastructure only
 
 `DatabaseService.raw` is the engine client on the transaction in flight, typed, and it reaches every table. It exists for code that is about the database rather than a domain: migration runners, health probes, and cleanup jobs that walk `deletionOrder()`. A use-case, orchestrator, controller or handler never injects it — it names its tables with `@InjectRepository`, so what it can write is what its constructor says, and a gate refuses `DatabaseService` there.
@@ -900,6 +926,7 @@ the other's types and never installs the peer behind it.
 | `generateId(prefix)` / `isId(value, prefix?)` / `idPrefixOf(value)` / `idTimestamp(id)` / `PrefixedId<'inv'>` | The id format of `@turystack/fields/id`, re-exported — `generateId` for fixtures, mocks and tests; the repository makes a row's key. See [Ids](#ids) |
 | `RESERVED_ID_PREFIXES` | The prefixes a library's own table owns, with that table and library |
 | `I18nService` | Translation sources, `applyTranslations`, `requestTranslations` — see [i18n](#i18n--content-in-every-locale) |
+| `SeedService` / `seedTables(schema)` / `APPLIED_SEED_TABLE` | Runs a seed only when its content changed, and the table that records it — see [Seeds that apply once](#seeds-that-apply-once) |
 | `runInLocale(locale, work)` / `currentLocale()` / `registerLocaleReader(reader)` / `normalizeLocale(tag)` | The operation's locale — the request context pushes its reader in |
 | `readReference(work)` | Reads i18n fields as their reference text — edit forms |
 | `contentLocales(value)` / `ContentLocale` | Per-field `{ locale, source_locale, translated }` of a read row or entity |
